@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 420" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- input -->
+  <rect x="30" y="92" width="110" height="44" rx="10" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="85" y="111" font-size="13" font-weight="600" fill="#334155" text-anchor="middle">exec 请求</text>
+  <text x="85" y="127" font-size="10.5" fill="#64748b" text-anchor="middle">argv · cwd · env</text>
+  <line x1="140" y1="114" x2="160" y2="114" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- stage 1 -->
+  <rect x="164" y="54" width="220" height="120" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <circle cx="190" cy="80" r="11" fill="#4338ca"/>
+  <text x="190" y="84" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle">1</text>
+  <text x="208" y="85" font-size="14.5" font-weight="700" fill="#0f172a">静态检查</text>
+  <text x="184" y="112" font-size="12" fill="#475569">shell AST 解析 · 正则规则</text>
+  <text x="184" y="132" font-size="12" fill="#475569">8 类 risk tag（外泄 / 凭据…）</text>
+  <text x="184" y="152" font-size="12" fill="#475569">hard deny 不可被覆盖</text>
+  <line x1="388" y1="114" x2="404" y2="114" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- stage 2 -->
+  <rect x="408" y="54" width="220" height="120" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <circle cx="434" cy="80" r="11" fill="#4338ca"/>
+  <text x="434" y="84" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle">2</text>
+  <text x="452" y="85" font-size="14.5" font-weight="700" fill="#0f172a">策略判定</text>
+  <text x="428" y="112" font-size="12" fill="#475569">全局默认 + 租户 YAML</text>
+  <text x="428" y="132" font-size="12" fill="#475569">hard deny / 需审批标记</text>
+  <text x="428" y="152" font-size="12" fill="#475569">决定是否触发 LLM 审查</text>
+  <line x1="632" y1="114" x2="648" y2="114" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- stage 3 -->
+  <rect x="652" y="54" width="220" height="120" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <circle cx="678" cy="80" r="11" fill="#4338ca"/>
+  <text x="678" y="84" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle">3</text>
+  <text x="696" y="85" font-size="14.5" font-weight="700" fill="#0f172a">LLM 风险审查</text>
+  <text x="672" y="112" font-size="12" fill="#475569">OpenAI 兼容 · strict JSON</text>
+  <text x="672" y="132" font-size="12" fill="#475569">超时 4s · 重试 ≤ 1 · 注入定界</text>
+  <text x="672" y="152" font-size="12" fill="#475569">fail-closed · 成功才缓存</text>
+  <line x1="876" y1="114" x2="892" y2="114" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- stage 4 -->
+  <rect x="896" y="54" width="220" height="120" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <circle cx="922" cy="80" r="11" fill="#4338ca"/>
+  <text x="922" y="84" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle">4</text>
+  <text x="940" y="85" font-size="14.5" font-weight="700" fill="#0f172a">决策合并</text>
+  <text x="916" y="112" font-size="12" fill="#475569">final = max(static,</text>
+  <text x="916" y="132" font-size="12" fill="#475569">policy, llm)</text>
+  <text x="916" y="152" font-size="12" fill="#475569">决策记录 + 指标 + 审计</text>
+
+  <!-- fan out -->
+  <line x1="1006" y1="174" x2="1006" y2="208" stroke="#94a3b8" stroke-width="1.5"/>
+  <line x1="188" y1="208" x2="1006" y2="208" stroke="#94a3b8" stroke-width="1.5"/>
+  <line x1="188" y1="208" x2="188" y2="232" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrowg)"/>
+  <line x1="456" y1="208" x2="456" y2="232" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrowg)"/>
+  <line x1="724" y1="208" x2="724" y2="232" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrowg)"/>
+  <line x1="992" y1="208" x2="992" y2="232" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrowg)"/>
+
+  <!-- outcomes -->
+  <rect x="68" y="238" width="240" height="64" rx="10" fill="#f0fdf4" stroke="#4ade80" stroke-width="1.5"/>
+  <text x="188" y="263" font-size="13.5" font-weight="700" fill="#15803d" text-anchor="middle">allow · 放行执行</text>
+  <text x="188" y="285" font-size="11.5" fill="#166534" text-anchor="middle">流经 worker 执行，用量落审计</text>
+
+  <rect x="336" y="238" width="240" height="64" rx="10" fill="#fef2f2" stroke="#f87171" stroke-width="1.5"/>
+  <text x="456" y="263" font-size="13.5" font-weight="700" fill="#b91c1c" text-anchor="middle">deny · 硬拒绝</text>
+  <text x="456" y="285" font-size="11.5" fill="#991b1b" text-anchor="middle">返回 denied + 审计事件</text>
+
+  <rect x="604" y="238" width="240" height="64" rx="10" fill="#fffbeb" stroke="#fbbf24" stroke-width="1.5"/>
+  <text x="724" y="263" font-size="13.5" font-weight="700" fill="#b45309" text-anchor="middle">require_approval</text>
+  <text x="724" y="285" font-size="11.5" fill="#92400e" text-anchor="middle">approval_id · 原子消费 · 四眼校验</text>
+
+  <rect x="872" y="238" width="240" height="64" rx="10" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="992" y="263" font-size="13.5" font-weight="700" fill="#1d4ed8" text-anchor="middle">upgrade_tier</text>
+  <text x="992" y="285" font-size="11.5" fill="#1e40af" text-anchor="middle">升级隔离层（gVisor / VM 预留）</text>
+
+  <!-- stats -->
+  <rect x="68" y="330" width="1044" height="62" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="590" y="356" font-size="12.5" fill="#334155" text-anchor="middle">护栏评测 v1（n = 250，离线）：恶意漏放 4/150 = 2.7% · benign FPR 2/100 = 2.0% · prompt-injection 绕过 0/20</text>
+  <text x="590" y="380" font-size="12" fill="#64748b" text-anchor="middle">LLM 审查与静态规则是风险信号与审批触发器，不是安全边界 · 决策全量可查询（CLI / API）</text>
+</svg>

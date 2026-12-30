@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 830" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowi" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- ===== Clients ===== -->
+  <rect x="40" y="18" width="1100" height="88" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="64" y="47" font-size="15" font-weight="700" fill="#0f172a">客户端</text>
+  <rect x="85" y="58" width="230" height="34" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <text x="200" y="79" font-size="13" fill="#334155" text-anchor="middle">airlock CLI</text>
+  <rect x="345" y="58" width="230" height="34" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <text x="460" y="79" font-size="13" fill="#334155" text-anchor="middle">Go SDK · pkg/client</text>
+  <rect x="605" y="58" width="230" height="34" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <text x="720" y="79" font-size="13" fill="#334155" text-anchor="middle">airlock-mcp（Claude / Cursor）</text>
+  <rect x="865" y="58" width="230" height="34" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <text x="980" y="79" font-size="13" fill="#334155" text-anchor="middle">Demo Agent（OpenAI 兼容）</text>
+
+  <!-- arrows clients -> CP -->
+  <line x1="200" y1="106" x2="200" y2="162" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="214" y="140" font-size="12" fill="#64748b">REST /v1 · API key 鉴权</text>
+  <line x1="980" y1="106" x2="980" y2="162" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="966" y="140" font-size="12" fill="#64748b" text-anchor="end">WS exec · 短期 sandbox token</text>
+
+  <!-- ===== Control plane ===== -->
+  <rect x="40" y="168" width="760" height="200" rx="12" fill="#f5f7ff" stroke="#818cf8" stroke-width="1.5"/>
+  <text x="64" y="198" font-size="16" font-weight="700" fill="#4338ca">airlockd · 控制面（Go）</text>
+
+  <!-- row A: admission pipeline -->
+  <rect x="64" y="214" width="156" height="32" rx="8" fill="#ffffff" stroke="#c7d2fe"/>
+  <text x="142" y="234" font-size="12.5" fill="#334155" text-anchor="middle">Auth（API Key→Scope）</text>
+  <line x1="224" y1="230" x2="242" y2="230" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arrowi)"/>
+  <rect x="246" y="214" width="156" height="32" rx="8" fill="#ffffff" stroke="#c7d2fe"/>
+  <text x="324" y="234" font-size="12.5" fill="#334155" text-anchor="middle">配额准入</text>
+  <line x1="406" y1="230" x2="424" y2="230" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arrowi)"/>
+  <rect x="428" y="214" width="156" height="32" rx="8" fill="#ffffff" stroke="#c7d2fe"/>
+  <text x="506" y="234" font-size="12.5" fill="#334155" text-anchor="middle">调度（暖池优先）</text>
+  <line x1="588" y1="230" x2="606" y2="230" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arrowi)"/>
+  <rect x="610" y="214" width="156" height="32" rx="8" fill="#ffffff" stroke="#c7d2fe"/>
+  <text x="688" y="234" font-size="12.5" fill="#334155" text-anchor="middle">租约 epoch · Reconcile</text>
+
+  <!-- row B: guardrail -->
+  <rect x="72" y="258" width="150" height="32" rx="8" fill="#ffffff" stroke="#c7d2fe"/>
+  <text x="147" y="278" font-size="12.5" fill="#334155" text-anchor="middle">① 静态 AST 规则</text>
+  <line x1="226" y1="274" x2="250" y2="274" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arrowi)"/>
+  <rect x="254" y="258" width="150" height="32" rx="8" fill="#ffffff" stroke="#c7d2fe"/>
+  <text x="329" y="278" font-size="12.5" fill="#334155" text-anchor="middle">② 策略判定</text>
+  <line x1="408" y1="274" x2="432" y2="274" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arrowi)"/>
+  <rect x="436" y="258" width="150" height="32" rx="8" fill="#ffffff" stroke="#c7d2fe"/>
+  <text x="511" y="278" font-size="12.5" fill="#334155" text-anchor="middle">③ LLM 风险审查</text>
+  <line x1="590" y1="274" x2="614" y2="274" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arrowi)"/>
+  <rect x="618" y="258" width="150" height="32" rx="8" fill="#ffffff" stroke="#c7d2fe"/>
+  <text x="693" y="278" font-size="12.5" fill="#334155" text-anchor="middle">④ 审批桥接</text>
+
+  <!-- row C: platform services -->
+  <rect x="74" y="302" width="155" height="30" rx="8" fill="#eef2ff" stroke="#c7d2fe"/>
+  <text x="151" y="321" font-size="12" fill="#4338ca" text-anchor="middle">审计（append-only）</text>
+  <rect x="253" y="302" width="155" height="30" rx="8" fill="#eef2ff" stroke="#c7d2fe"/>
+  <text x="330" y="321" font-size="12" fill="#4338ca" text-anchor="middle">Prometheus 指标</text>
+  <rect x="432" y="302" width="155" height="30" rx="8" fill="#eef2ff" stroke="#c7d2fe"/>
+  <text x="509" y="321" font-size="12" fill="#4338ca" text-anchor="middle">traceparent 传播</text>
+  <rect x="611" y="302" width="155" height="30" rx="8" fill="#eef2ff" stroke="#c7d2fe"/>
+  <text x="688" y="321" font-size="12" fill="#4338ca" text-anchor="middle">快照 / 模板元数据</text>
+
+  <!-- ===== Storage column ===== -->
+  <line x1="800" y1="213" x2="840" y2="213" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="840" y="168" width="300" height="90" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="864" y="198" font-size="15" font-weight="700" fill="#0f172a">Postgres</text>
+  <text x="864" y="222" font-size="12.5" fill="#475569">元数据 · 配额 · 租约 · 审计事件</text>
+  <text x="864" y="242" font-size="12" fill="#64748b">24h 幂等创建 · 用量统计</text>
+
+  <line x1="800" y1="323" x2="840" y2="323" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="840" y="278" width="300" height="90" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="864" y="308" font-size="15" font-weight="700" fill="#0f172a">BlobStore</text>
+  <text x="864" y="332" font-size="12.5" fill="#475569">模板 · 快照 layer · 内容寻址</text>
+  <text x="864" y="352" font-size="12" fill="#64748b">本地目录 → MinIO / S3</text>
+
+  <!-- CP -> worker -->
+  <line x1="420" y1="368" x2="420" y2="422" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="435" y="402" font-size="12" fill="#64748b">内部 API · 心跳 / 租约 / 下发（Ed25519 短期 token）</text>
+
+  <!-- ===== Worker ===== -->
+  <rect x="40" y="428" width="1100" height="170" rx="12" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.5"/>
+  <text x="64" y="458" font-size="16" font-weight="700" fill="#0f766e">airlock-worker · root / 特权容器（Linux）</text>
+
+  <rect x="71" y="474" width="190" height="32" rx="8" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="166" y="494" font-size="12.5" fill="#334155" text-anchor="middle">暖池 Warmpool</text>
+  <rect x="283" y="474" width="190" height="32" rx="8" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="378" y="494" font-size="12.5" fill="#334155" text-anchor="middle">WS exec · PTY 会话</text>
+  <rect x="495" y="474" width="190" height="32" rx="8" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="590" y="494" font-size="12.5" fill="#334155" text-anchor="middle">文件 API（防路径穿越）</text>
+  <rect x="707" y="474" width="190" height="32" rx="8" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="802" y="494" font-size="12.5" fill="#334155" text-anchor="middle">快照 · Fork</text>
+  <rect x="919" y="474" width="190" height="32" rx="8" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="1014" y="494" font-size="12.5" fill="#334155" text-anchor="middle">GC · Tombstone</text>
+
+  <rect x="105" y="518" width="220" height="32" rx="8" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="215" y="538" font-size="12.5" fill="#334155" text-anchor="middle">uid / pid 槽位管理</text>
+  <rect x="355" y="518" width="220" height="32" rx="8" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="465" y="538" font-size="12.5" fill="#334155" text-anchor="middle">nftables 出口规则</text>
+  <rect x="605" y="518" width="220" height="32" rx="8" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="715" y="538" font-size="12.5" fill="#334155" text-anchor="middle">内嵌 egress proxy</text>
+  <rect x="855" y="518" width="220" height="32" rx="8" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="965" y="538" font-size="12.5" fill="#334155" text-anchor="middle">启动 GC 残留清理</text>
+
+  <!-- worker -> sandbox -->
+  <line x1="420" y1="598" x2="420" y2="632" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="434" y="622" font-size="12" fill="#64748b">native runtime · 内核原语</text>
+
+  <!-- ===== Sandbox ===== -->
+  <rect x="40" y="638" width="760" height="132" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="64" y="666" font-size="15" font-weight="700" fill="#b45309">sandbox 实例</text>
+
+  <rect x="65" y="680" width="110" height="30" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <text x="120" y="699" font-size="12" fill="#334155" text-anchor="middle">userns</text>
+  <rect x="185" y="680" width="110" height="30" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <text x="240" y="699" font-size="12" fill="#334155" text-anchor="middle">overlayfs</text>
+  <rect x="305" y="680" width="110" height="30" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <text x="360" y="699" font-size="12" fill="#334155" text-anchor="middle">cgroup v2</text>
+  <rect x="425" y="680" width="110" height="30" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <text x="480" y="699" font-size="12" fill="#334155" text-anchor="middle">seccomp BPF</text>
+  <rect x="545" y="680" width="110" height="30" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <text x="600" y="699" font-size="12" fill="#334155" text-anchor="middle">Landlock</text>
+  <rect x="665" y="680" width="110" height="30" rx="8" fill="#f1f5f9" stroke="#e2e8f0"/>
+  <text x="720" y="699" font-size="12" fill="#334155" text-anchor="middle">netns+veth</text>
+
+  <text x="420" y="746" font-size="12.5" fill="#475569" text-anchor="middle" font-family="ui-monospace,'SF Mono',Menlo,Consolas,monospace">__init（PID 1）→ __exec shim → rlimit · caps 清零 · no_new_privs → execve</text>
+
+  <!-- ===== Egress ===== -->
+  <line x1="800" y1="688" x2="840" y2="688" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="840" y="638" width="300" height="132" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="864" y="666" font-size="15" font-weight="700" fill="#0f172a">egress proxy</text>
+  <text x="864" y="688" font-size="12" fill="#475569">veth · nftables 只放行代理端口</text>
+  <text x="864" y="706" font-size="12" fill="#475569">域名白名单 · SSRF · pinned DNS</text>
+  <text x="864" y="724" font-size="12" fill="#475569">字节配额 · 计量 · 审计</text>
+  <text x="864" y="746" font-size="12" fill="#b91c1c">默认 none：无默认路由</text>
+
+  <line x1="990" y1="770" x2="990" y2="788" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="880" y="790" width="220" height="36" rx="18" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="990" y="812" font-size="12.5" fill="#334155" text-anchor="middle">公网 · 仅白名单域名</text>
+
+  <text x="64" y="814" font-size="11.5" fill="#64748b">机制层是安全边界；护栏（静态规则 / LLM 审查）是风险信号与审批触发器，不是边界 → docs/threat-model.md</text>
+</svg>
