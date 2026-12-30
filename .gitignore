@@ -1,0 +1,31 @@
+# Build outputs
+/bin/
+/dist/
+/templates/*/build/
+*.test
+*.out
+coverage.*
+*.prof
+
+# Local environment / logs
+/.dev/
+/scripts/demo/out/
+.env
+.env.*
+*.log
+
+# Go workspace files
+go.work
+go.work.sum
+
+# Python caches (demo driver / helper scripts)
+__pycache__/
+*.py[cod]
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

@@ -1,0 +1,102 @@
+# Airlock development quickstart compose file.
+#
+# Linux VM quickstart (worker runs natively as root via scripts/dev-up.sh or systemd):
+#   cp deploy/docker-compose.yml docker-compose.yml  # or use -f deploy/docker-compose.yml
+#   docker compose -f deploy/docker-compose.yml up -d postgres
+#
+# macOS / Docker Desktop split-worker-container profile:
+#   # host: airlockd + Postgres + CLI. Only the privileged worker runs in Docker.
+#   docker compose -f deploy/docker-compose.yml --profile worker-container up -d worker
+#
+# Optional containerized control plane (Linux host networking):
+#   docker compose -f deploy/docker-compose.yml --profile cp-container up -d airlockd
+name: airlock
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: airlock
+    ports:
+      - "${AIRLOCK_POSTGRES_PORT:-15432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d airlock"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - airlock-pgdata:/var/lib/postgresql/data
+
+  airlockd:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.worker
+    profiles: ["cp-container"]
+    image: airlock:local
+    entrypoint: ["/usr/local/bin/airlockd"]
+    command:
+      - --listen
+      - "0.0.0.0:8080"
+      - --database-url
+      - postgres://postgres:password@postgres:5432/airlock?sslmode=disable
+      - --worker-token
+      - ${AIRLOCK_WORKER_TOKEN:-dev-worker-token}
+      - --blob-dir
+      - /var/lib/airlock/blobs
+    # airlockd refuses plaintext non-loopback HTTP unless TLS is configured;
+    # this profile is for a trusted local development network with a TLS
+    # reverse proxy in front or use the host-native airlockd from dev-up.sh.
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - airlock-blobs:/var/lib/airlock/blobs
+
+  worker:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.worker
+    profiles: ["worker-container"]
+    image: airlock:local
+    privileged: true
+    cgroup: host
+    cgroup_parent: airlock.slice
+    entrypoint:
+      - /bin/bash
+      - -c
+      - /usr/local/bin/setup-container.sh && exec /usr/local/bin/airlock-worker
+        --worker-id ${AIRLOCK_WORKER_ID:-w-container-1}
+        --state-dir /var/lib/airlock/worker
+        --cgroup-root /sys/fs/cgroup/airlock.slice
+        --init-binary /usr/local/bin/airlock-sandbox
+        --templates-dir /var/lib/airlock/templates
+        --listen 0.0.0.0:9091
+        --endpoint ${AIRLOCK_WORKER_ENDPOINT:-http://127.0.0.1:9091}
+        --control-url ${AIRLOCK_CONTROL_URL:-http://host.docker.internal:8080}
+        --worker-token ${AIRLOCK_WORKER_TOKEN:-dev-worker-token}
+        --disk-mode ${AIRLOCK_WORKER_DISK_MODE:-loop}
+        --overlay-mode ${AIRLOCK_WORKER_OVERLAY_MODE:-init}
+        --cpu-milli ${AIRLOCK_WORKER_CPU_MILLI:-16000}
+        --memory-bytes ${AIRLOCK_WORKER_MEMORY_BYTES:-17179869184}
+        --max-sandboxes ${AIRLOCK_WORKER_MAX_SANDBOXES:-100}
+        --warm python=1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "9091:9091"
+    environment:
+      AIRLOCK_WORKER_STATE: /var/lib/airlock/worker
+      AIRLOCK_WORKER_TEMPLATE: /var/lib/airlock/templates/python
+    volumes:
+      - ${AIRLOCK_TEMPLATE_DIR:-./templates/python/build}:/var/lib/airlock/templates/python:ro
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+      - airlock-worker-state:/var/lib/airlock/worker
+
+volumes:
+  airlock-pgdata:
+  airlock-blobs:
+  airlock-worker-state:

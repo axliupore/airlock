@@ -1,0 +1,24 @@
+{
+  "name": "python",
+  "layers": ["rootfs"],
+  "workdir": "/workspace",
+  "env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/root",
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+    "PYTHONUNBUFFERED": "1",
+    "PIP_NO_CACHE_DIR": "1",
+    "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+    "PIP_BREAK_SYSTEM_PACKAGES": "1"
+  },
+  "resources": {
+    "cpu_milli": 1000,
+    "memory_bytes": 536870912,
+    "pids_limit": 256,
+    "disk_bytes": 268435456
+  },
+  "seccomp_profile": "seccomp/profile.yaml",
+  "default_uid": 0,
+  "default_gid": 0
+}

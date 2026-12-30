@@ -1,0 +1,41 @@
+# Production-style Airlock worker / control-plane image.
+# Build context: repository root.
+#   docker build -f deploy/Dockerfile.worker -t airlock:local .
+# Runtime template rootfs is mounted read-only at /var/lib/airlock/templates/python
+# (build it on the host with ./templates/python/build.sh; Docker is not used at
+# sandbox runtime).
+FROM golang:1.26-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -o /out/airlock-sandbox ./cmd/airlock-sandbox && \
+    CGO_ENABLED=0 go build -trimpath -o /out/airlock-worker ./cmd/airlock-worker && \
+    CGO_ENABLED=0 go build -trimpath -o /out/airlockd ./cmd/airlockd && \
+    CGO_ENABLED=0 go build -trimpath -o /out/egress-proxy ./cmd/egress-proxy && \
+    CGO_ENABLED=0 go build -trimpath -o /out/airlock ./cmd/airlock
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        coreutils \
+        e2fsprogs \
+        iproute2 \
+        nftables \
+        tar \
+        util-linux \
+        zstd \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /var/lib/airlock/templates /var/lib/airlock/blobs /var/lib/airlock/worker /run/airlock \
+    && chmod 755 /run/airlock
+
+COPY --from=build /out/airlock-sandbox /out/airlock-worker /out/airlockd /out/egress-proxy /out/airlock /usr/local/bin/
+COPY scripts/setup-container.sh /usr/local/bin/setup-container.sh
+RUN chmod 755 /usr/local/bin/setup-container.sh
+
+# Worker requires privileged + host cgroup namespace; it is normally started by
+# docker-compose.yml or systemd on a dedicated Linux VM.
+ENTRYPOINT ["/usr/local/bin/airlock-worker"]

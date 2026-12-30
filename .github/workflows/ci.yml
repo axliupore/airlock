@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit + lint + race
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - name: gofmt check
+        run: |
+          unformatted="$(gofmt -l cmd internal pkg examples benchmarks redteam tools)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed on:"; echo "$unformatted"; exit 1
+          fi
+      - name: go vet
+        run: |
+          go vet ./...
+          GOOS=linux go vet ./...
+      - name: unit tests (race)
+        run: go test -race ./...
+      - name: guardrail evaluation report is reproducible
+        run: |
+          go run ./tools/evalguard --evalset guardrail/evalset/ --out /tmp/guardrail-eval.md
+          diff -u docs/guardrail-eval.md /tmp/guardrail-eval.md
+      - name: build all binaries
+        run: |
+          go build ./cmd/airlock-sandbox ./cmd/airlockd ./cmd/airlock-worker ./cmd/airlock ./cmd/airlock-mcp ./cmd/egress-proxy ./examples/agent ./tools/evalguard ./benchmarks/cmd/parsebench
+
+  integration-docker:
+    name: privileged Docker integration (best effort)
+    runs-on: ubuntu-24.04
+    # GitHub-hosted runners can run privileged containers but nested kernel
+    # features (overlay-on-overlay, loop devices, userns, nftables) vary by
+    # runner image; this job is indicative and not required. Use a self-hosted
+    # Ubuntu 24.04 VM job below for required integration gating.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - name: build python template (airlock-python-template:local)
+        run: ./templates/python/build.sh
+      - name: run privileged integration in Docker (prints explicit skips)
+        run: |
+          docker build -t airlock-test:local -f deploy/test/Dockerfile deploy/test
+          docker run --rm --privileged --cgroupns=host --add-host=host.docker.internal:host-gateway \
+            -v "$PWD":/src -w /src -e GOCACHE=/tmp/gocache -e GOFLAGS=-mod=mod airlock-test:local \
+            bash -c '
+              set -e
+              for i in $(seq 6 63); do [ -e /dev/loop$i ] || mknod /dev/loop$i b 7 $i; chmod 660 /dev/loop$i; done
+              truncate -s 4G /state.img && mkfs.ext4 -q -F /state.img && mkdir -p /mnt/airlock-state
+              if ! mount -o loop /state.img /mnt/airlock-state 2>/dev/null; then dev=$(losetup -f --show /state.img); mount "$dev" /mnt/airlock-state; fi
+              chmod 755 /mnt/airlock-state
+              export AIRLOCK_TEST_STATE_BASE=/mnt/airlock-state
+              go test -tags integration -count=1 -timeout 600s ./internal/native/cgroup ./internal/native/diskquota ./internal/native/initproto ./internal/native/seccomp ./internal/worker ./redteam
+            '
+
+  integration-vm:
+    name: Ubuntu 24.04 privileged VM integration (self-hosted)
+    # Requires a self-hosted runner labelled [self-hosted, linux, airlock-vm]
+    # with root/sudo, Docker (for template build), loop devices, cgroup v2,
+    # and Postgres reachable for control-plane integration tests.
+    runs-on: [self-hosted, linux, airlock-vm]
+    # Until a self-hosted runner is attached, do not block PRs; the job still
+    # runs and prints capability-probe failures/skips when a runner exists.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - name: run scripts/ci-vm.sh as root
+        run: sudo -E env "PATH=$PATH" ./scripts/ci-vm.sh

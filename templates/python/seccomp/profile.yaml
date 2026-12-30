@@ -1,0 +1,84 @@
+# Default deny-mode seccomp profile for the Python template.
+# Unknown / not-yet-added dangerous syscalls are allowed; the deny list below
+# follows DESIGN 4.5 and the built-in argument filters cover clone namespace
+# flags, ioctl(TIOCSTI) and socket(domain,type).
+version: 1
+mode: deny
+default_action: allow
+
+rules:
+  # Namespace / mount / privilege transitions
+  mount: errno:EPERM
+  umount2: errno:EPERM
+  pivot_root: errno:EPERM
+  chroot: errno:EPERM
+  setns: errno:EPERM
+  unshare: errno:EPERM
+  mount_setattr: errno:EPERM
+  open_tree: errno:EPERM
+  move_mount: errno:EPERM
+  fsopen: errno:EPERM
+  fsmount: errno:EPERM
+  fspick: errno:EPERM
+
+  # Modules, reboot, time, host identity
+  kexec_load: errno:EPERM
+  kexec_file_load: errno:EPERM
+  init_module: errno:EPERM
+  finit_module: errno:EPERM
+  delete_module: errno:EPERM
+  reboot: errno:EPERM
+  swapon: errno:EPERM
+  swapoff: errno:EPERM
+  acct: errno:EPERM
+  settimeofday: errno:EPERM
+  clock_settime: errno:EPERM
+  clock_adjtime: errno:EPERM
+  adjtimex: errno:EPERM
+  sethostname: errno:EPERM
+  setdomainname: errno:EPERM
+
+  # Identity changes are done by the shim before seccomp is installed
+  setuid: errno:EPERM
+  setgid: errno:EPERM
+  setreuid: errno:EPERM
+  setregid: errno:EPERM
+  setresuid: errno:EPERM
+  setresgid: errno:EPERM
+  setgroups: errno:EPERM
+  setfsuid: errno:EPERM
+  setfsgid: errno:EPERM
+  capset: errno:EPERM
+
+  # Kernel attack surface
+  bpf: errno:EPERM
+  perf_event_open: errno:EPERM
+  userfaultfd: errno:EPERM
+  io_uring_setup: errno:EPERM
+  io_uring_enter: errno:EPERM
+  io_uring_register: errno:EPERM
+  keyctl: errno:EPERM
+  add_key: errno:EPERM
+  request_key: errno:EPERM
+  process_vm_readv: errno:EPERM
+  process_vm_writev: errno:EPERM
+  kcmp: errno:EPERM
+  pidfd_getfd: errno:EPERM
+  ptrace: errno:EPERM
+  open_by_handle_at: errno:EPERM
+  name_to_handle_at: errno:EPERM
+
+  # Misc kernel information leaks
+  syslog: errno:EPERM
+  lookup_dcookie: errno:EPERM
+  fanotify_init: errno:EPERM
+
+  # clone3 is answered with ENOSYS so glibc/Go fall back to clone(), whose
+  # flags can be inspected by seccomp.
+  clone3: errno:ENOSYS
+
+arg_filters:
+  clone_namespaces: true
+  ioctl_tiocsti: true
+  socket_domains: [unix, inet, inet6]
+  socket_types: [stream, dgram]

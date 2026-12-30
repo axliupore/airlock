@@ -1,0 +1,10 @@
+bin/
+templates/*/build/
+.dev/
+scripts/demo/out/
+.git/
+*.test
+*.log
+__pycache__/
+*.py[cod]
+.DS_Store

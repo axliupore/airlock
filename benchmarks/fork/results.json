@@ -1,0 +1,17 @@
+{
+  "benchmark": "snapshot install + parallel fork + parallel exec",
+  "results": [
+    {
+      "count": 1,
+      "install_plus_fork_ms": 25,
+      "parallel_exec_ms": 106,
+      "per_fork_ms": 25.406
+    },
+    {
+      "count": 5,
+      "install_plus_fork_ms": 63,
+      "parallel_exec_ms": 108,
+      "per_fork_ms": 12.6858
+    }
+  ]
+}

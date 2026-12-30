@@ -1,0 +1,178 @@
+{
+  "generated_at": "2026-12-29T16:21:38Z",
+  "environment": {
+    "arch": "aarch64",
+    "cpus": "14",
+    "go": "go version go1.26.12 linux/arm64",
+    "kernel": "Linux 7.3.7-orbstack",
+    "mode": "docker"
+  },
+  "benchmarks": [
+    {
+      "name": "BenchmarkColdCreate",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 138276,
+        "allocs/op": 614,
+        "ns/op": 22386891
+      }
+    },
+    {
+      "name": "BenchmarkColdCreate",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 152019,
+        "allocs/op": 616,
+        "ns/op": 28433857
+      }
+    },
+    {
+      "name": "BenchmarkColdCreate",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 139273,
+        "allocs/op": 615,
+        "ns/op": 28977520
+      }
+    },
+    {
+      "name": "BenchmarkWarmClaim",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 51867,
+        "allocs/op": 335,
+        "ns/op": 603016
+      }
+    },
+    {
+      "name": "BenchmarkWarmClaim",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 52467,
+        "allocs/op": 343,
+        "ns/op": 580682
+      }
+    },
+    {
+      "name": "BenchmarkWarmClaim",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 47487,
+        "allocs/op": 333,
+        "ns/op": 594573
+      }
+    },
+    {
+      "name": "BenchmarkExecTrue",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 144398,
+        "allocs/op": 481,
+        "ns/op": 2686736
+      }
+    },
+    {
+      "name": "BenchmarkExecTrue",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 140699,
+        "allocs/op": 481,
+        "ns/op": 2586860
+      }
+    },
+    {
+      "name": "BenchmarkExecTrue",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 143565,
+        "allocs/op": 479,
+        "ns/op": 2136392
+      }
+    },
+    {
+      "name": "BenchmarkExecPythonPrint",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 140053,
+        "allocs/op": 483,
+        "ns/op": 7166324
+      }
+    },
+    {
+      "name": "BenchmarkExecPythonPrint",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 145813,
+        "allocs/op": 484,
+        "ns/op": 7135228
+      }
+    },
+    {
+      "name": "BenchmarkExecPythonPrint",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 145650,
+        "allocs/op": 483,
+        "ns/op": 7043219
+      }
+    },
+    {
+      "name": "BenchmarkIdleMemory",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 11896,
+        "allocs/op": 56,
+        "idle_mb": 1.344,
+        "ns/op": 79592
+      }
+    },
+    {
+      "name": "BenchmarkIdleMemory",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 11897,
+        "allocs/op": 56,
+        "idle_mb": 1.344,
+        "ns/op": 109846
+      }
+    },
+    {
+      "name": "BenchmarkIdleMemory",
+      "iterations": 10,
+      "metrics": {
+        "B/op": 11896,
+        "allocs/op": 56,
+        "idle_mb": 1.047,
+        "ns/op": 186959
+      }
+    }
+  ],
+  "warm_claim_stats": {
+    "max_ms": 1.495,
+    "min_ms": 0.289,
+    "p50_ms": 0.516,
+    "p95_ms": 0.757,
+    "samples": 25
+  },
+  "extras": {
+    "concurrent": {
+      "create_p50_ms": 220.876,
+      "create_p95_ms": 434.264,
+      "create_total_ms": 463,
+      "destroy_total_ms": 58,
+      "exec_total_ms": 32,
+      "n": 50
+    },
+    "destroy_ms": 20.078,
+    "file_read_1mb_ms": 0.168,
+    "file_write_1mb_ms": 0.409,
+    "pty_exec_ms": 2.05
+  },
+  "fork_bench": {
+    "count": 5,
+    "install_plus_fork_ms": 58,
+    "parallel_exec_ms": 108,
+    "per_fork_ms": 11.7932
+  },
+  "leak_test": "iterations=500 elapsed=16.030452803s avg=32.060905ms"
+}
