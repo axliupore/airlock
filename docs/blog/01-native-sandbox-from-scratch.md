@@ -94,12 +94,13 @@ short-lived sandbox token.
 
 ## Proving it
 
-The redteam suite (`redteam/README.md`) has 27 tests mapped to DESIGN 6.8 and
-runs in privileged Linux CI: fork/memory/disk/thread bombs, ptrace/PID/proc
-visibility, mount/unshare/clone3, dangerous syscalls, open_by_handle_at,
-TIOCSTI, raw sockets, Landlock, zombies, kill -9 init, and resource leak
-checks. In the documented container environment 27/27 pass; tests skip with an
-explicit reason when a kernel capability is missing.
+The redteam suite (`redteam/README.md`) has 45 tests: the original 27 are
+mapped to DESIGN 6.8 and 18 extended cases probe seccomp/socket matrices,
+Landlock operations, /proc and device policies, rlimits, uid_map writes,
+host env/fd/signal isolation, file API /tmp isolation, snapshot extraction,
+warm-pool reuse, IPC/UTS namespaces, egress IP-range/CONNECT/UDP/IPv6 checks
+and guardrail bypasses. In the documented container environment 45/45 pass;
+tests skip with an explicit reason when a kernel capability is missing.
 
 None of this makes a shared kernel a VM boundary. The native tier is for
 semi-trusted LLM code; hostile multi-tenant workloads should run one trust

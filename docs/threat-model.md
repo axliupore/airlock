@@ -148,7 +148,7 @@ Client / agent / MCP ── API key scopes ──> airlockd (control plane)
 ## 6. Verification pointers
 
 - `go run ./tools/evalguard --evalset guardrail/evalset/ --out docs/guardrail-eval.md` — guardrail metrics with Wilson 95% CIs (malicious miss 4/150 = 2.7%, benign FPR 2/100 = 2.0%, injection bypass 0/20).
-- `go test ./redteam/... -tags=integration -v` — 27/27 pass in the documented
+- `go test ./redteam/... -tags=integration -v` — 45/45 pass in the documented
   privileged Linux test environment (`redteam/README.md`).
 - `./tools/chaos/run.sh` — worker/init/proxy kill, disk, DB disconnect, CP crash
   recovery, 500x leak test.

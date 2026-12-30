@@ -3,6 +3,37 @@
 All notable changes to Airlock are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Red team suite expanded from 27 to 45 cases: 40-syscall seccomp matrix,
+  clone/unshare/setns namespace-flag matrix, socket domain/type filter matrix,
+  Landlock operation matrix, `/proc` masking and `/proc/sys` read-only checks,
+  device allowlist/mknod, rlimits and fd exhaustion, host env/PID/fd
+  isolation, uid_map/gid_map write denial, seccomp inheritance in threads and
+  children, SysV IPC/UTS isolation, warm-pool claim isolation, snapshot
+  extraction traversal/symlink/hardlink/setuid checks, 26 reserved IP-range
+  proxy rejections, CONNECT port/tunnel policy, UDP/IPv6 no-egress checks and
+  a 27-case guardrail bypass matrix.
+- Worker now embeds a policy-aware egress proxy by default; control plane adds
+  `/internal/egress/resolve` and `/internal/egress/events` for per-sandbox
+  policy resolution, daily quota enforcement, audit, `usage_daily` and
+  Prometheus metrics.
+- Demo scripts 05–08 (Go SDK tour, resource limits, MCP stdio, network
+  isolation) and repository hygiene files (CONTRIBUTING, SECURITY,
+  .gitattributes).
+- Control-plane integration auth-matrix test for internal endpoints.
+
+### Fixed
+
+- Standalone `egress-proxy` now exits on SIGINT/SIGTERM by closing its
+  listener when the context is cancelled.
+- Plain-HTTP egress proxy now reports `egress_allowed` with metered bytes even
+  when the client closes the response early.
+- Go baseline aligned on Go 1.26 across `go.mod`, README and CI/Dockerfile;
+  fake-IP DNS (198.18.0.0/15) rejection caveat documented.
+
 ## [v0.1.0] - 2026-12-30
 
 First public milestone: a self-contained Linux sandbox runtime and Agent

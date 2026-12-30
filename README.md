@@ -52,7 +52,7 @@
 - **风险护栏与审批**：shell AST 静态规则（8 类 risk tag + 不可覆盖 hard deny）、严格 YAML/JSON 策略、OpenAI 兼容 LLM 风险审查（strict JSON、4s 超时、重试≤1、fail-closed、仅缓存成功结果、prompt-injection 定界符）、审批流（`approval_required` → `approval:write` 审批 → 一次性原子消费；`cmd_hash` 绑定 argv/cwd/env/引用文件摘要；`require_distinct_approver` 四眼校验）、`decisions`/审计/查询 API/CLI、250 条评测集与 Wilson 置信区间。
 - **快照与 Fork**：冻结 cgroup + `syncfs` + `tar --xattrs --acls` + zstd 归档 upper 到内容寻址 BlobStore + manifest；保留 whiteout/xattr/ACL；另解包缓存 + 共享只读 lower（共享 snapshot UID 映射）+ 每 fork 独立 upper；1→5 fork ~58–63ms（目标 ≤500ms）；fork 配额预留、并发限流（每快照 2）、refcount 触发器、`active→deleting→deleted` tombstone GC 与离线 worker layer 清理。
 - **MCP / Demo Agent / 演示脚本**：`airlock-mcp` 暴露 8 个沙箱工具（stdin/SSE；**不暴露审批工具**）；OpenAI 兼容 Demo Agent（工具循环 + tool 输出注入过滤 + 离线确定性 demo）；八个可复现演示脚本（数据分析出 PNG、注入阻断、审批流、Fork 并行、SDK 全链路、资源限制执行、MCP stdio、默认网络隔离）。
-- **CI/红队/基准**：27 项自动化红队（27/27 通过）、chaos 故障注入、500 次建删泄漏测试、完整 benchmark 矩阵/图表与 fork 压测、CI 分层流程。
+- **CI/红队/基准**：45 项自动化红队（45/45 通过）、chaos 故障注入、500 次建删泄漏测试、完整 benchmark 矩阵/图表与 fork 压测、CI 分层流程。
 
 ## 快速开始
 
@@ -117,7 +117,7 @@ MCP 配置（Claude/Cursor 等）：
 
 - **安全边界是机制层**：namespace/rootfs/cgroup/seccomp/Landlock/netns/nftables/egress proxy/文件 API/token fencing。**LLM 审查和静态规则只是风险信号与审批触发器，不是边界**。
 - **共享内核**：native tier 不是 VM 级隔离；同一 worker 仅适合同一信任域，跨信任域敌对负载需拆 worker/VM 或升级 gVisor/Firecracker tier。worker root == 宿主机 root，必须部署在独立 VM/受信主机并保护 CP-worker 内部通道。
-- **红队 27/27 通过**（环境：`airlock-test:local` 特权 Linux 容器，Linux 7.3.7-orbstack aarch64，2026-12-29；无 git 仓库故无 commit SHA）：覆盖 fork 炸弹/OOM/磁盘硬限/线程、ptrace/PID/proc、mount/unshare/clone3/危险 syscall/open_by_handle_at、host 路径/docker.sock、/sys/kcore、TIOCSTI、raw/packet socket、直连公网与代理 SSRF/白名单/DNS rebinding/外泄计量、文件穿越/符号链接、Landlock、僵尸、kill init 清理、setuid/提权、prompt injection、销毁泄漏、公开逃逸手法集。完整逐项结果表：[redteam/README.md](redteam/README.md)。
+- **红队 45/45 通过**（环境：`airlock-test:local` 特权 Linux 容器，Linux 7.3.7-orbstack aarch64，2026-12-30）：除原有 fork 炸弹/OOM/磁盘硬限/线程、ptrace/PID/proc、mount/unshare/clone3、危险 syscall、open_by_handle_at、host 路径/docker.sock、/sys/kcore、TIOCSTI、raw/packet socket、直连公网/代理 SSRF/白名单/DNS rebinding/外泄计量、文件穿越/符号链接、Landlock、僵尸、kill init、setuid/提权、prompt injection、销毁泄漏外，新增 40 项危险 syscall 扩展矩阵、namespace 标志矩阵、socket 域/类型过滤、Landlock 操作矩阵、/proc 屏蔽与 /proc/sys 只读、设备白名单/mknod、rlimit/fd、host env/PID/fd 隔离、uid_map 写入拒绝、子进程/线程 seccomp 继承、SysV IPC/UTS 隔离、暖池复用隔离、快照解包穿越/链接/setuid、26 个保留 IP 段代理拦截、CONNECT 端口/隧道策略、UDP/IPv6 无出口、27 条护栏绕过矩阵。完整逐项结果表：[redteam/README.md](redteam/README.md)。
 
 ### 护栏评测（Guardrail eval v1）
 
@@ -185,7 +185,7 @@ internal/     native（rootfs/process/initproto/cgroup/seccomp/landlock/diskquot
               guard（static/policy/llm/eval） · egress · store（migrations/blob） · obs
 examples/     agent（OpenAI 兼容 Demo Agent）
 guardrail/    evalset（250 条 JSONL）
-redteam/      27 项红队测试
+redteam/      45 项红队测试
 benchmarks/   run.sh / results.json / chart.svg / fork/
 scripts/      dev-up.sh / setup-vm.sh / setup-container.sh / ci-vm.sh / test-docker.sh / demo/
 deploy/       Dockerfile.worker / docker-compose.yml / nftables.conf / test/Dockerfile

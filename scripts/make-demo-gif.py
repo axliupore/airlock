@@ -108,7 +108,7 @@ slides = [
         "title": "Evidence in the repo",
         "subtitle": "Every claim has a reproducible script and raw data",
         "lines": [
-            ("redteam:   27/27 PASS (redteam/README.md)", GREEN),
+            ("redteam:   45/45 PASS (redteam/README.md)", GREEN),
             ("guardrail: eval n=250, miss 4/150 (2.7%), benign FPR 2/100 (2.0%)", GREEN),
             ("benchmark: warm claim P50 0.52ms, exec /bin/true 2.6ms, fork 1->5 58-63ms", GREEN),
             ("leak:      500x create/exec/destroy, zero residue, 16.0s", GREEN),
