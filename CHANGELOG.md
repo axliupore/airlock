@@ -34,6 +34,11 @@ All notable changes to Airlock are documented here. Format follows
 - Go baseline aligned on Go 1.26 across `go.mod`, README and CI/Dockerfile;
   fake-IP DNS (198.18.0.0/15) rejection caveat documented.
 
+### Changed
+
+- README restructured around a short hook/quickstart, demo table and concise
+  capability, security and performance sections.
+
 ## [v0.1.0] - 2026-12-30
 
 First public milestone: a self-contained Linux sandbox runtime and Agent
