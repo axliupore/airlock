@@ -96,16 +96,23 @@ type Match struct {
 }
 
 type Egress struct {
-	Default        string   `yaml:"default" json:"default"`
-	AllowHosts     []string `yaml:"allow_hosts" json:"allow_hosts,omitempty"`
-	DenyPrivateIP  *bool    `yaml:"deny_private_ip" json:"deny_private_ip,omitempty"`
-	DenyMetadataIP *bool    `yaml:"deny_metadata_ip" json:"deny_metadata_ip,omitempty"`
-	MaxBytesPerDay int64    `yaml:"max_bytes_per_day" json:"max_bytes_per_day,omitempty"`
+	// Default is "deny" (allowlist-only: an explicit empty allow_hosts denies
+	// every host) or "allow" (no host allowlist restriction).
+	Default string `yaml:"default" json:"default"`
+	// AllowHosts is a pointer so "omitted" (nil: deny all under default=deny)
+	// is distinguishable from an explicit list, including an explicit [].
+	AllowHosts     *[]string `yaml:"allow_hosts" json:"allow_hosts,omitempty"`
+	AllowedPorts   []int     `yaml:"allowed_ports" json:"allowed_ports,omitempty"`
+	MaxConns       int       `yaml:"max_conns" json:"max_conns,omitempty"`
+	DenyPrivateIP  *bool     `yaml:"deny_private_ip" json:"deny_private_ip,omitempty"`
+	DenyMetadataIP *bool     `yaml:"deny_metadata_ip" json:"deny_metadata_ip,omitempty"`
+	MaxBytesPerDay int64     `yaml:"max_bytes_per_day" json:"max_bytes_per_day,omitempty"`
 }
 
 // DefaultDocument returns the built-in defaults equivalent to Appendix C
 // (LLM disabled unless a policy/file enables it).
 func DefaultDocument() Document {
+	defaultHosts := []string{"pypi.org", "files.pythonhosted.org", "pypi.python.org"}
 	return Document{
 		Version: 1,
 		Defaults: Defaults{
@@ -136,7 +143,8 @@ func DefaultDocument() Document {
 			{ID: "approval-network-install", Match: Match{TagsAny: []string{static.TagNetworkInstall}}, Action: ActionRequireApproval},
 		},
 		Egress: &Egress{
-			Default: "deny", AllowHosts: []string{"pypi.org", "files.pythonhosted.org", "pypi.python.org"},
+			Default: "deny", AllowHosts: &defaultHosts,
+			AllowedPorts: []int{80, 443},
 		},
 	}
 }
@@ -287,6 +295,17 @@ func (d *Document) fillAndValidate() error {
 		if d.Egress.Default != "deny" && d.Egress.Default != "allow" {
 			return fmt.Errorf("guardrail policy: invalid egress.default %q", d.Egress.Default)
 		}
+		for _, port := range d.Egress.AllowedPorts {
+			if port < 1 || port > 65535 {
+				return fmt.Errorf("guardrail policy: invalid egress.allowed_ports entry %d", port)
+			}
+		}
+		if d.Egress.MaxConns < 0 {
+			return fmt.Errorf("guardrail policy: egress.max_conns must not be negative")
+		}
+		if d.Egress.MaxBytesPerDay < 0 {
+			return fmt.Errorf("guardrail policy: egress.max_bytes_per_day must not be negative")
+		}
 	}
 	return nil
 }
@@ -340,18 +359,27 @@ func matchRule(m Match, sig static.Signal, cmd Command) bool {
 		}
 	}
 	if m.Shell != "" {
-		want := normalizeSpaces(m.Shell)
-		ok := strings.Contains(normalizeSpaces(cmd.ShellAST), want)
-		if !ok {
-			for _, pc := range cmd.Parsed {
-				if strings.Contains(normalizeSpaces(pc), want) {
-					ok = true
-					break
+		// A plain command pattern (e.g. "rm -rf /") is matched token- and
+		// flag-aware against unwrapped commands; complex patterns keep the
+		// generic normalised-text matching below.
+		if matched, simple := static.MatchCommandPattern(m.Shell, cmd.Argv, cmd.Parsed); simple {
+			if !matched {
+				return false
+			}
+		} else {
+			want := normalizeSpaces(m.Shell)
+			ok := strings.Contains(normalizeSpaces(cmd.ShellAST), want)
+			if !ok {
+				for _, pc := range cmd.Parsed {
+					if strings.Contains(normalizeSpaces(pc), want) {
+						ok = true
+						break
+					}
 				}
 			}
-		}
-		if !ok {
-			return false
+			if !ok {
+				return false
+			}
 		}
 	}
 	if len(m.TagsAny) > 0 {

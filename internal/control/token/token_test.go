@@ -61,6 +61,22 @@ func TestSignVerifyAndErrors(t *testing.T) {
 			t.Errorf("Verify(%q) succeeded", bad)
 		}
 	}
+	// Issued-at far in the future (beyond clock skew) is rejected.
+	futureIat, err := s.Sign(Claims{Type: TypeSandbox, IssuedAt: time.Now().Add(10 * time.Minute).Unix(), ExpiresAt: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Verify(futureIat); !errors.Is(err, ErrInvalid) {
+		t.Errorf("future iat err=%v, want ErrInvalid", err)
+	}
+	// Not-before in the future is rejected.
+	futureNbf, err := s.Sign(Claims{Type: TypeSandbox, NotBefore: time.Now().Add(10 * time.Minute).Unix(), ExpiresAt: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Verify(futureNbf); !errors.Is(err, ErrInvalid) {
+		t.Errorf("future nbf err=%v, want ErrInvalid", err)
+	}
 	// Missing type/exp on sign.
 	if _, err := s.Sign(Claims{Type: TypeSandbox}); err == nil {
 		t.Error("Sign without exp should fail")

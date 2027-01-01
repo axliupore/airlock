@@ -42,16 +42,19 @@ func (s *Service) RecordEgressEvent(ctx context.Context, workerID string, ev peg
 	if workerID == "" {
 		return &APIError{Status: http.StatusForbidden, Code: "forbidden", Message: "worker identity is required"}
 	}
-	if ev.SandboxID != "" {
-		tenantID, owner, err := s.sandboxOwner(ctx, ev.SandboxID)
-		if err != nil {
-			return err
-		}
-		if owner != workerID {
-			return &APIError{Status: http.StatusForbidden, Code: "forbidden", Message: "sandbox does not belong to this worker"}
-		}
-		ev.TenantID = tenantID
+	if ev.SandboxID == "" {
+		return &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "sandbox_id is required for egress events"}
 	}
+	tenantID, owner, err := s.sandboxOwner(ctx, ev.SandboxID)
+	if err != nil {
+		return err
+	}
+	if owner != workerID {
+		return &APIError{Status: http.StatusForbidden, Code: "forbidden", Message: "sandbox does not belong to this worker"}
+	}
+	// Tenant is always derived from the sandbox row, never trusted from the
+	// worker-supplied event.
+	ev.TenantID = tenantID
 	return s.egressService().RecordEvent(ctx, ev)
 }
 

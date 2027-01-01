@@ -38,6 +38,14 @@ const (
 //	rlimits -> bounding set drop -> identity -> capset(0) -> no_new_privs
 //	-> chdir -> Landlock -> seccomp(TSYNC) -> execve
 func RunShim() int {
+	// The shim runs as sandbox uid 0 and is parked on the gate pipe for a
+	// short but attacker-reachable window. Clear dumpability before touching
+	// any untrusted input so /proc/<pid>/mem is not writable from inside the
+	// sandbox even when kernel.yama.ptrace_scope=0.
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "airlock-exec: prctl(PR_SET_DUMPABLE): %v\n", err)
+		return 1
+	}
 	// Keep all setup on one OS thread; the exec replaces the whole process.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -45,8 +53,8 @@ func RunShim() int {
 	// Ensure the status pipe is close-on-exec. On successful execve it closes
 	// and the init process reads EOF; on setup failure we write an error.
 	if _, err := unix.FcntlInt(shimStatusFD, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
-		// Without status reporting we can still try to continue; failures will
-		// simply be reported through stderr/exit code.
+		_, _ = fmt.Fprintf(os.Stderr, "airlock-exec: fcntl(status fd): %v\n", err)
+		return 1
 	}
 	fail := func(err error) int {
 		msg := []byte(err.Error())
@@ -136,9 +144,10 @@ func RunShim() int {
 		return fail(fmt.Errorf("chdir %s: %w", cwd, err))
 	}
 
-	// 5) Landlock (write-class rights only; reads stay open).
+	// 5) Landlock. Policy is fail-closed: a policy-enabled exec must install
+	// every right it relies on (including REFER and TRUNCATE) or fail.
 	if spec.Landlock.Enabled {
-		if err := landlock.Apply(spec.Landlock); err != nil && !landlock.IsUnsupported(err) {
+		if err := landlock.Apply(spec.Landlock); err != nil {
 			return fail(err)
 		}
 	}
@@ -227,6 +236,12 @@ func applyIdentity(uid, gid uint32) error {
 }
 
 func clearCaps() error {
+	// Ambient capabilities would otherwise be raised back with the capability
+	// sets still present on some kernels; clear them explicitly before capset.
+	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil &&
+		!errors.Is(err, unix.EINVAL) {
+		return fmt.Errorf("prctl(PR_CAP_AMBIENT_CLEAR_ALL): %w", err)
+	}
 	hdr := capHeader{Version: 0x20080522} // _LINUX_CAPABILITY_VERSION_3
 	data := [2]capData{}
 	_, _, errno := unix.Syscall(unix.SYS_CAPSET,

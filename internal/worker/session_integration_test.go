@@ -103,14 +103,13 @@ func TestFileAPIOpenat2PathsSymlinksAndLimits(t *testing.T) {
 	if _, err := sb.ReadFile(ctx, "/workspace/magic_link", io.Discard); err == nil {
 		t.Errorf("magic link via /proc/self/root should be blocked by RESOLVE_NO_MAGICLINKS")
 	}
-	// Writing through a symlink stays inside the sandbox rootfs; it must never
-	// touch the host /etc.
-	if err := sb.WriteFile(ctx, "/workspace/etc_link/airlock_escape", strings.NewReader("inside-rootfs"), 0o644); err != nil {
-		t.Fatalf("write through in-root /etc symlink: %v", err)
+	// Trusted writes never follow sandbox-controlled symlinks and stay inside
+	// the configured writable subtrees; they must never touch the host /etc.
+	if err := sb.WriteFile(ctx, "/workspace/etc_link/airlock_escape", strings.NewReader("inside-rootfs"), 0o644); err == nil {
+		t.Errorf("write through in-root /etc symlink succeeded, want rejection")
 	}
-	var viaEtc bytes.Buffer
-	if _, err := sb.ReadFile(ctx, "/etc/airlock_escape", &viaEtc); err != nil || viaEtc.String() != "inside-rootfs" {
-		t.Errorf("read back /etc/airlock_escape = %q err=%v", viaEtc.String(), err)
+	if err := sb.WriteFile(ctx, "/etc/airlock_escape", strings.NewReader("inside-rootfs"), 0o644); err == nil {
+		t.Errorf("direct write outside writable policy (/etc) succeeded, want rejection")
 	}
 	if _, err := os.Stat("/etc/airlock_escape"); err == nil {
 		t.Errorf("host /etc/airlock_escape was created!")
@@ -265,7 +264,7 @@ func TestWarmPoolClaimReplenishAndClose(t *testing.T) {
 	sbAny, err := m.Create(ctx, rt.Spec{
 		ID: fmt.Sprintf("warmclaim-%d", os.Getpid()), Template: "python", Tier: rt.TierNative,
 		Network:   rt.NetworkSpec{Mode: rt.NetworkNone},
-		Resources: defaultTestRes(),
+		Resources: warmTestRes(),
 		Env:       map[string]string{"AIRLOCK_WARM_PROBE": "yes"},
 		Workdir:   "/tmp",
 	})
@@ -301,12 +300,10 @@ func TestWarmPoolClaimReplenishAndClose(t *testing.T) {
 	if strings.TrimSpace(string(procs)) == "" {
 		t.Fatalf("new sb-<id>/init cgroup is empty")
 	}
-	// Old sb-warm-* cgroup directory must be gone.
+	// Old sb-warm-* cgroup is pinned by the warm init's cgroup namespace
+	// until the claimed sandbox exits; it must be removed by Destroy below.
 	oldWarmID := filepath.Base(sb.dir) // dir is sandboxes/warm-<n>
 	oldCgroup := filepath.Join(m.cg.WorkerPath(), "sb-"+oldWarmID)
-	if _, err := os.Stat(oldCgroup); !os.IsNotExist(err) {
-		t.Errorf("old warm cgroup %s still exists after claim: %v", oldCgroup, err)
-	}
 	// Wait: old cgroup id was sb-warm-X where oldWarmID = warm-X.
 	if !strings.HasPrefix(oldWarmID, "warm-") {
 		t.Errorf("claimed sandbox dir base=%q, expected warm-*", oldWarmID)
@@ -325,6 +322,9 @@ func TestWarmPoolClaimReplenishAndClose(t *testing.T) {
 	// Close destroys all unclaimed warm containers and their cgroups/dirs.
 	if err := sb.Destroy(ctx); err != nil {
 		t.Fatalf("Destroy claimed: %v", err)
+	}
+	if _, err := os.Stat(oldCgroup); !os.IsNotExist(err) {
+		t.Errorf("old warm cgroup %s still exists after destroy: %v", oldCgroup, err)
 	}
 	if err := m.Close(ctx); err != nil {
 		t.Fatalf("Manager.Close: %v", err)
@@ -370,6 +370,40 @@ func TestWarmPoolColdFallbackIsCounted(t *testing.T) {
 	}
 	if stats.Misses < 1 {
 		t.Errorf("warm stats=%+v, want misses>=1 for cold fallback", stats)
+	}
+	out := shExec(t, sb, "echo ok")
+	requireExit(t, out, rt.ExitExited, 0)
+}
+
+func TestWarmPoolSmallerDiskFallsBackToCold(t *testing.T) {
+	// A disk request smaller than the warm container's disk must not be served
+	// from the warm pool: the warm image cannot shrink, so claiming it would
+	// silently over-provision disk beyond the requested quota.
+	m := newTestManager(t, func(c *Config) {
+		c.WarmPool = map[string]int{"python": 1}
+	})
+	waitWarmReady(t, m, "python", 1, 10*time.Second)
+	res := defaultTestRes()
+	res.DiskBytes = 32 << 20
+	sb := newTestSandbox(t, m, res)
+	var stats WarmPoolStats
+	for _, st := range m.WarmStats() {
+		if st.Template == "python" {
+			stats = st
+		}
+	}
+	if stats.Misses < 1 || stats.Hits != 0 {
+		t.Errorf("warm stats=%+v, want misses>=1 hits=0 for smaller-disk cold fallback", stats)
+	}
+	if sb.resources.DiskBytes != res.DiskBytes {
+		t.Errorf("sandbox disk_bytes=%d, want %d", sb.resources.DiskBytes, res.DiskBytes)
+	}
+	imgInfo, err := os.Stat(filepath.Join(sb.dir, "disk.img"))
+	if err != nil {
+		t.Fatalf("stat disk image: %v", err)
+	}
+	if imgInfo.Size() != res.DiskBytes {
+		t.Errorf("disk image size=%d, want %d", imgInfo.Size(), res.DiskBytes)
 	}
 	out := shExec(t, sb, "echo ok")
 	requireExit(t, out, rt.ExitExited, 0)

@@ -5,11 +5,14 @@ package netns
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -23,22 +26,6 @@ import (
 // permissions, etc.) is missing. Callers must fail loudly, never silently
 // degrade proxy mode.
 var ErrUnavailable = errors.New("netns: capability unavailable")
-
-// Config configures the per-worker sandbox network manager.
-type Config struct {
-	CIDR      string // IPAM IPv4 range, e.g. 10.200.0.0/16
-	ProxyPort int    // host egress proxy TCP port (nftables only allows this port)
-}
-
-func (c Config) withDefaults() Config {
-	if c.CIDR == "" {
-		c.CIDR = "10.200.0.0/16"
-	}
-	if c.ProxyPort == 0 {
-		c.ProxyPort = 3128
-	}
-	return c
-}
 
 // Attachment describes one sandbox veth/IP allocation.
 type Attachment struct {
@@ -74,6 +61,26 @@ func NewManager(cfg Config) (*Manager, error) {
 
 // Config returns the effective config.
 func (m *Manager) Config() Config { return m.cfg }
+
+// interfaceNames derives per-worker host/peer interface names.
+func (m *Manager) interfaceNames(id string, taken func(string) bool) (host, peer string, err error) {
+	hp, pp := m.cfg.hostPrefix(), m.cfg.peerPrefix()
+	for attempt := 0; attempt < 256; attempt++ {
+		h := sha256.Sum256([]byte(fmt.Sprintf("%s#%d", id, attempt)))
+		short := hex.EncodeToString(h[:3])
+		candHost := hp + short
+		candPeer := pp + short
+		if taken != nil && (taken(candHost) || taken(candPeer)) {
+			continue
+		}
+		return candHost, candPeer, nil
+	}
+	return "", "", errors.New("netns: unable to derive unique interface names")
+}
+
+func (m *Manager) ownsLink(name string) bool {
+	return strings.HasPrefix(name, m.cfg.hostPrefix()) || strings.HasPrefix(name, m.cfg.peerPrefix())
+}
 
 // Lookup returns the attachment for sandboxID, if any.
 func (m *Manager) Lookup(sandboxID string) *Attachment {
@@ -131,7 +138,7 @@ func (m *Manager) Attach(ctx context.Context, sandboxID string, initPid int) (*A
 	if err != nil {
 		return nil, err
 	}
-	hostIf, peerIf, err := InterfaceNames(sandboxID, m.takenLocked)
+	hostIf, peerIf, err := m.interfaceNames(sandboxID, m.takenLocked)
 	if err != nil {
 		m.ipam.Free(slot)
 		return nil, err
@@ -274,8 +281,9 @@ func (m *Manager) Detach(ctx context.Context, sandboxID string) error {
 	return firstErr
 }
 
-// GC removes stale airlock-* / sb-* links not owned by this manager and the
-// nft table when no active attachments exist (worker restart cleanup).
+// GC removes stale links owned by this worker (matching its per-worker
+// interface prefixes) and this worker's nft table when no active attachments
+// exist. Other workers' links/tables are never touched.
 func (m *Manager) GC(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -284,7 +292,7 @@ func (m *Manager) GC(ctx context.Context) error {
 	if err == nil {
 		for _, l := range links {
 			name := l.Attrs().Name
-			if !strings.HasPrefix(name, "airlock-") && !strings.HasPrefix(name, "sb-") {
+			if !m.ownsLink(name) {
 				continue
 			}
 			if m.takenLocked(name) {
@@ -312,25 +320,25 @@ func isPermErr(err error) bool {
 }
 
 // nftScript builds the per-worker nftables rules. It only matches traffic
-// arriving on airlock-* interfaces (sandbox veths), leaving every other host
-// interface untouched. All other traffic from sandboxes (including DNS,
-// direct public IPs, host services) is dropped; only the proxy port is allowed.
-func nftScript(proxyPort int) string {
-	return fmt.Sprintf(`table inet airlock
-delete table inet airlock
-table inet airlock {
+// arriving on this worker's sandbox veth interfaces and only allows the proxy
+// port toward this worker's own IPAM range (the per-sandbox host gateway),
+// never to arbitrary host addresses or other services on the proxy port.
+func nftScript(table, hostPrefix, cidr string, proxyPort int) string {
+	return fmt.Sprintf(`table inet %s
+delete table inet %s
+table inet %s {
   chain input {
     type filter hook input priority filter; policy accept;
-    iifname "airlock-*" tcp dport %d accept
-    iifname "airlock-*" drop
+    iifname "%s*" ip daddr %s tcp dport %d accept
+    iifname "%s*" drop
   }
   chain forward {
     type filter hook forward priority filter; policy accept;
-    iifname "airlock-*" drop
-    oifname "airlock-*" drop
+    iifname "%s*" drop
+    oifname "%s*" drop
   }
 }
-`, proxyPort)
+`, table, table, table, hostPrefix, cidr, proxyPort, hostPrefix, hostPrefix, hostPrefix)
 }
 
 func (m *Manager) ensureNFTLocked() error {
@@ -341,7 +349,7 @@ func (m *Manager) ensureNFTLocked() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, nft, "-f", "-")
-	cmd.Stdin = strings.NewReader(nftScript(m.cfg.ProxyPort))
+	cmd.Stdin = strings.NewReader(nftScript(m.cfg.TableName(), m.cfg.hostPrefix(), m.cfg.CIDR, m.cfg.ProxyPort))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -357,7 +365,7 @@ func (m *Manager) deleteNFTTable() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, nft, "delete", "table", "inet", "airlock")
+	cmd := exec.CommandContext(ctx, nft, "delete", "table", "inet", m.cfg.TableName())
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -370,7 +378,8 @@ func (m *Manager) deleteNFTTable() error {
 	return nil
 }
 
-// NFTTableExists is a test helper reporting whether table inet airlock exists.
+// NFTTableExists is a test helper reporting whether any Airlock per-worker
+// nftables table exists.
 func NFTTableExists() bool {
 	nft, err := exec.LookPath("nft")
 	if err != nil {
@@ -378,10 +387,24 @@ func NFTTableExists() bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, nft, "list", "table", "inet", "airlock").Run() == nil
+	out, err := exec.CommandContext(ctx, nft, "list", "tables").Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "table" && fields[1] == "inet" && strings.HasPrefix(fields[2], "airlock") {
+			return true
+		}
+	}
+	return false
 }
 
-// ListAirlockLinks returns interface names starting with airlock- or sb-
+// airlockLinkRe matches legacy (4-hex) and current (6-hex) per-worker veth
+// prefixes so diagnostics and GC see interfaces created by any worker version.
+var airlockLinkRe = regexp.MustCompile(`^(airlock-|al[0-9a-f]{4,6}-|sb-|sb[0-9a-f]{4,6}-)`)
+
+// ListAirlockLinks returns interface names belonging to any Airlock worker
 // (test/GC diagnostics).
 func ListAirlockLinks() ([]string, error) {
 	links, err := netlink.LinkList()
@@ -391,7 +414,7 @@ func ListAirlockLinks() ([]string, error) {
 	var out []string
 	for _, l := range links {
 		n := l.Attrs().Name
-		if strings.HasPrefix(n, "airlock-") || strings.HasPrefix(n, "sb-") {
+		if airlockLinkRe.MatchString(n) {
 			out = append(out, n)
 		}
 	}

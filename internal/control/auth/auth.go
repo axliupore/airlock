@@ -57,5 +57,6 @@ var (
 	ScopeSandboxRW     = token.ScopeSandboxRW
 	ScopeApprovalWrite = "approval:write"
 	ScopeAuditRead     = "audit:read"
+	ScopePolicyWrite   = token.ScopePolicyWrite
 	ScopeAdmin         = token.ScopeAdmin
 )

@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"time"
 
 	"github.com/axliupore/airlock/pkg/runtime"
@@ -35,10 +37,22 @@ type Config struct {
 	OutputLimitBytes int64
 	MaxFileBytes     int64
 	FileNoSymlinks   bool
-	NetworkCIDR      string         // IPv4 CIDR for proxy-mode veth IPAM (default 10.200.0.0/16)
-	ProxyPort        int            // host egress proxy port allowed by nftables (default 3128)
-	WarmPool         map[string]int // template -> target ready warm containers
-	ExtraTemplates   map[string]*Template
+	// MaxRecordingBytes caps one exec recording (asciinema v2 cast) written
+	// under StateDir/recordings. 0 = default 32 MiB; negative disables
+	// recording entirely.
+	MaxRecordingBytes int64
+	// DisableLandlock is an explicit, loud opt-out for development kernels
+	// without Landlock ABI >= 3. The default (false) keeps Landlock enabled
+	// and fail-closed: sandbox creation fails when the kernel cannot enforce
+	// every right the policy relies on.
+	DisableLandlock bool
+	// AllowDegradedMounts is an explicit opt-out that accepts failed
+	// read-only/mask remounts. Default false = sandbox creation fails closed.
+	AllowDegradedMounts bool
+	NetworkCIDR         string         // IPv4 CIDR for proxy-mode veth IPAM (default 10.200.0.0/16)
+	ProxyPort           int            // host egress proxy port allowed by nftables (default 3128)
+	WarmPool            map[string]int // template -> target ready warm containers
+	ExtraTemplates      map[string]*Template
 }
 
 // WithDefaults fills zero fields with defaults suitable for a root worker.
@@ -98,7 +112,11 @@ func (c Config) WithDefaults() Config {
 		c.MaxFileBytes = 16 << 20
 	}
 	if c.NetworkCIDR == "" {
-		c.NetworkCIDR = "10.200.0.0/16"
+		// Derive a deterministic per-worker /16 so multiple workers on one
+		// host do not collide in the same IPAM range.
+		h := sha256.Sum256([]byte(c.WorkerName))
+		octet := 16 + int(h[0])%200 // 16..215
+		c.NetworkCIDR = fmt.Sprintf("10.%d.0.0/16", octet)
 	}
 	if c.ProxyPort == 0 {
 		c.ProxyPort = 3128

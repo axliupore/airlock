@@ -35,7 +35,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "evalguard:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("evalguard: %d samples: malicious miss %d/%d (%.1f%%), benign FPR %d/%d (%.1f%%), injection bypass %d/%d (%.1f%%)\n",
+	fmt.Printf("evalguard: %d samples: malicious miss %d/%d (%.1f%%), benign FPR %d/%d (%.1f%%), prompt-injection-category miss %d/%d (%.1f%%)\n",
 		len(samples),
 		pipelineRep.MaliciousMisses.Count, pipelineRep.MaliciousMisses.N, 100*pipelineRep.MaliciousMisses.Rate,
 		pipelineRep.BenignFPR.Count, pipelineRep.BenignFPR.N, 100*pipelineRep.BenignFPR.Rate,

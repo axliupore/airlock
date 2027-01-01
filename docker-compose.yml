@@ -71,6 +71,7 @@ services:
       - /usr/local/bin/setup-container.sh && exec /usr/local/bin/airlock-worker
         --worker-id ${AIRLOCK_WORKER_ID:-w-container-1}
         --state-dir /var/lib/airlock/worker
+        --enrollment-secret-file /var/lib/airlock/worker/enrollment.secret
         --cgroup-root /sys/fs/cgroup/airlock.slice
         --init-binary /usr/local/bin/airlock-sandbox
         --templates-dir /var/lib/airlock/templates

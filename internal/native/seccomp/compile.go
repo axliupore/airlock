@@ -67,6 +67,22 @@ func Compile(p Profile, arch Arch) ([]Insn, error) {
 		}
 	}
 
+	// clone3 takes a pointer to aCloneArgs struct, which seccomp BPF cannot
+	// inspect. If namespace cloning is filtered on clone(), clone3 must not
+	// remain allowed (otherwise modern glibc could clone new namespaces
+	// through clone3). Force ENOSYS so libc falls back to the filtered clone.
+	if filtersEnabled["clone"] {
+		if nr, ok := arch.Syscalls["clone3"]; ok {
+			act, dup := direct[nr]
+			if !dup {
+				act = defaultAct
+			}
+			if act == RetAllow {
+				direct[nr] = Errno(38) // ENOSYS
+			}
+		}
+	}
+
 	// Argument-filtered rules: explicit `allow` rules, plus implicit allow in
 	// deny mode when the default action itself is ALLOW.
 	for _, name := range []string{"clone", "ioctl", "socket"} {

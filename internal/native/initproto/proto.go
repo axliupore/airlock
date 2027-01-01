@@ -77,6 +77,23 @@ var ErrProtocolMismatch = errors.New("protocol_mismatch")
 // ErrFrameTooLarge is returned for frames larger than MaxFrameSize.
 var ErrFrameTooLarge = errors.New("frame too large")
 
+// ValidExecID reports whether id is a safe exec identifier (1..32 chars of
+// [A-Za-z0-9_-]). Shared by the sandbox supervisor and the worker so both
+// sides enforce identical validation.
+func ValidExecID(id string) bool {
+	if len(id) == 0 || len(id) > 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // InitReady is sent by __init once mounts are ready.
 type InitReady struct {
 	PID             int      `json:"pid"`
@@ -151,6 +168,10 @@ type FileOpenReq struct {
 	Path  string `json:"path"`
 	Flags uint64 `json:"flags"`
 	Mode  uint32 `json:"mode"`
+	// Atomic asks __init to write the data fd into a temp file in the same
+	// directory and rename it over Path (O_TMPFILE-style replace). Used by
+	// the worker WriteFile API so readers never observe a truncated file.
+	Atomic bool `json:"atomic,omitempty"`
 }
 
 // FileOK carries the opened fd.

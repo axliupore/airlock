@@ -105,9 +105,6 @@ func enableControllers(dir string, wanted, required []string) error {
 		if !avail[c] {
 			continue
 		}
-		if err := checkRequired(c, required); err != nil {
-			return err
-		}
 		cur, err := readControllerSet(filepath.Join(dir, "cgroup.subtree_control"))
 		if err != nil {
 			return err
@@ -129,15 +126,6 @@ func enableControllers(dir string, wanted, required []string) error {
 		parts = append(parts, "+"+c)
 	}
 	return writeFile(filepath.Join(dir, "cgroup.subtree_control"), strings.Join(parts, " "))
-}
-
-func checkRequired(c string, required []string) error {
-	for _, r := range required {
-		if r == c {
-			return nil
-		}
-	}
-	return nil
 }
 
 func readControllerSet(path string) (map[string]bool, error) {
@@ -346,19 +334,25 @@ func (s *Session) Kill() error { return killPath(s.Path) }
 func killPath(path string) error {
 	if err := writeFile(filepath.Join(path, "cgroup.kill"), "1"); err == nil {
 		return nil
-	} else if _, statErr := os.Stat(filepath.Join(path, "cgroup.kill")); statErr != nil {
-		// Kernel < 5.14 fallback: kill each pid.
-		pids, perr := readPids(filepath.Join(path, "cgroup.procs"))
-		if perr != nil {
-			return err
-		}
-		for _, pid := range pids {
-			_ = unix.Kill(pid, unix.SIGKILL)
-		}
-		return nil
-	} else {
+	} else if _, statErr := os.Stat(filepath.Join(path, "cgroup.kill")); statErr == nil {
 		return err
 	}
+	// Kernel < 5.14 fallback: kill every pid in this cgroup and all
+	// descendants (cgroup.procs is not recursive).
+	var pids []int
+	_ = filepath.WalkDir(path, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() || d.Name() != "cgroup.procs" {
+			return nil
+		}
+		if got, perr := readPids(p); perr == nil {
+			pids = append(pids, got...)
+		}
+		return nil
+	})
+	for _, pid := range pids {
+		_ = unix.Kill(pid, unix.SIGKILL)
+	}
+	return nil
 }
 
 // Stats reads usage from a cgroup directory.

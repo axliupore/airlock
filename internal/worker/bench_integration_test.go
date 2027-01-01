@@ -66,7 +66,7 @@ func BenchmarkColdCreate(b *testing.B) {
 func BenchmarkWarmClaim(b *testing.B) {
 	silenceBenchLogs()
 	m := newTestManager(b, func(c *Config) { c.WarmPool = map[string]int{"python": 1} })
-	res := defaultTestRes()
+	res := warmTestRes()
 	ctx := context.Background()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -154,7 +154,7 @@ func TestWarmClaimLatencyStats(t *testing.T) {
 	silenceBenchLogs()
 	m := newTestManager(t, func(c *Config) { c.WarmPool = map[string]int{"python": 1} })
 	ctx := context.Background()
-	res := defaultTestRes()
+	res := warmTestRes()
 	const samples = 25
 	lat := make([]time.Duration, 0, samples)
 	for i := 0; i < samples; i++ {

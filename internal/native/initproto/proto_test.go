@@ -59,10 +59,18 @@ func TestEncodeRejectsOversize(t *testing.T) {
 	if _, err := EncodeFrame(MsgExecReq, big); !errors.Is(err, ErrFrameTooLarge) {
 		t.Fatalf("EncodeFrame err=%v, want ErrFrameTooLarge", err)
 	}
-	// Exactly at the limit is accepted.
+	// A Ping whose JSON payload exceeds the frame limit is rejected: the JSON
+	// wrapper {"x":"…"} adds 8 bytes, so MaxBodySize-2 of raw payload with the
+	// wrapper overshoots by 6.
 	raw := bytes.Repeat([]byte("a"), MaxBodySize-2)
-	if _, err := EncodeFrame(MsgPing, map[string]string{"x": string(raw)}); err == nil {
-		// JSON overhead makes this too large; construct a padding-free check below.
+	if _, err := EncodeFrame(MsgPing, map[string]string{"x": string(raw)}); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("oversize Ping frame accepted")
+	}
+	// Exactly at the limit is accepted: length = 2 (reserved) + payload, and
+	// the payload is raw + 8 JSON wrapper bytes.
+	exact := bytes.Repeat([]byte("a"), MaxFrameSize-10)
+	if _, err := EncodeFrame(MsgPing, map[string]string{"x": string(exact)}); err != nil {
+		t.Fatalf("exactly-at-limit Ping frame rejected: %v", err)
 	}
 	frame, err := EncodeFrame(MsgReset, nil)
 	if err != nil {

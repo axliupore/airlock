@@ -18,11 +18,6 @@ import (
 // Labels is a low-cardinality label set (never include tenant ids).
 type Labels map[string]string
 
-type metricKey struct {
-	name   string
-	labels string
-}
-
 type series struct {
 	labels Labels
 	value  float64

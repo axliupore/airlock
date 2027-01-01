@@ -3,18 +3,25 @@
 package process
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strings"
 
 	"github.com/axliupore/airlock/internal/native/initproto"
+	"github.com/axliupore/airlock/internal/native/landlock"
 	"golang.org/x/sys/unix"
 )
 
 // handleFileOpen implements MsgFileOpenReq with openat2(RESOLVE_IN_ROOT |
-// RESOLVE_NO_MAGICLINKS). The opened fd is returned via SCM_RIGHTS in
-// MsgFileOK (also for writes), or MsgFileErr with a stable E* code.
+// RESOLVE_NO_MAGICLINKS). Writes always add RESOLVE_NO_SYMLINKS so sandbox
+// content cannot steer a trusted write through a symlink, and writes are
+// confined to the Landlock policy's writable subtrees. Only regular files are
+// writable and only regular files/directories are readable through the API
+// (procfs/sysfs/devfs special files are rejected).
 func (s *supervisor) handleFileOpen(req initproto.FileOpenReq, fds []int) {
 	defer initproto.CloseFDs(fds)
 	dataFd := -1
@@ -30,8 +37,27 @@ func (s *supervisor) handleFileOpen(req initproto.FileOpenReq, fds []int) {
 		sendErr("EINVAL", int(unix.EINVAL), "path must be a normalized relative path")
 		return
 	}
+	writeIntent := fileWriteIntent(req.Flags, dataFd)
+	if writeIntent && !writablePathAllowed(s.landlock, req.Path) {
+		sendErr("EACCES", int(unix.EACCES), "write path is outside the sandbox writable policy")
+		return
+	}
+	if req.Atomic && writeIntent {
+		fd, err := s.atomicWrite(req, dataFd)
+		if err != nil {
+			en := errnoOf(err)
+			sendErr(errnoCode(en), int(en), err.Error())
+			return
+		}
+		if err := s.conn.Send(initproto.MsgFileOK, initproto.FileOK{ReqID: req.ReqID}, fd); err != nil {
+			_ = unix.Close(fd)
+			return
+		}
+		_ = unix.Close(fd)
+		return
+	}
 	resolve := uint64(unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS)
-	if s.cfg.FileNoSymlinks {
+	if writeIntent || s.cfg.FileNoSymlinks {
 		resolve |= unix.RESOLVE_NO_SYMLINKS
 	}
 	how := &unix.OpenHow{
@@ -43,6 +69,24 @@ func (s *supervisor) handleFileOpen(req initproto.FileOpenReq, fds []int) {
 	if err != nil {
 		en := errnoOf(err)
 		sendErr(errnoCode(en), int(en), err.Error())
+		return
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		en := errnoOf(err)
+		sendErr(errnoCode(en), int(en), err.Error())
+		return
+	}
+	kind := st.Mode & unix.S_IFMT
+	if writeIntent && kind != unix.S_IFREG {
+		_ = unix.Close(fd)
+		sendErr("EACCES", int(unix.EACCES), "only regular files may be written through the file API")
+		return
+	}
+	if !writeIntent && kind != unix.S_IFREG && kind != unix.S_IFDIR {
+		_ = unix.Close(fd)
+		sendErr("EACCES", int(unix.EACCES), "special files cannot be read through the file API")
 		return
 	}
 	if dataFd >= 0 {
@@ -58,6 +102,139 @@ func (s *supervisor) handleFileOpen(req initproto.FileOpenReq, fds []int) {
 		return
 	}
 	_ = unix.Close(fd)
+}
+
+func fileWriteIntent(flags uint64, dataFd int) bool {
+	const writeMask = uint64(unix.O_WRONLY | unix.O_RDWR | unix.O_CREAT | unix.O_TRUNC | unix.O_APPEND)
+	if dataFd >= 0 || flags&writeMask != 0 {
+		return true
+	}
+	// O_TMPFILE is defined as (__O_TMPFILE | O_DIRECTORY), so it must not be
+	// OR'd into the mask above: otherwise O_DIRECTORY alone (e.g. List/open
+	// directory reads) would be misclassified as a write.
+	tmp := uint64(unix.O_TMPFILE)
+	return tmp != 0 && flags&tmp == tmp
+}
+
+// writablePathAllowed confines trusted writes to the same subtrees the
+// Landlock policy grants to sandbox processes. With the policy explicitly
+// disabled (dev opt-out) the whole sandbox root is writable as before.
+func writablePathAllowed(p landlock.Policy, rel string) bool {
+	if !p.Enabled {
+		return true
+	}
+	abs := path.Clean("/" + rel)
+	for _, d := range p.WritableDirs {
+		d = path.Clean(d)
+		if d == "/" || abs == d || strings.HasPrefix(abs, d+"/") {
+			return true
+		}
+	}
+	for _, f := range p.WritableFiles {
+		if abs == path.Clean(f) {
+			return true
+		}
+	}
+	return false
+}
+
+// atomicWrite writes dataFd to a fresh temp file next to req.Path and
+// renames it into place, returning an O_PATH fd for the final file. Parent
+// directories are resolved with RESOLVE_NO_SYMLINKS so neither path component
+// can be redirected by sandbox content.
+func (s *supervisor) atomicWrite(req initproto.FileOpenReq, dataFd int) (int, error) {
+	if dataFd < 0 {
+		return -1, unix.EINVAL
+	}
+	base := path.Base(req.Path)
+	if base == "" || base == "." || base == ".." || base == "/" {
+		return -1, unix.EINVAL
+	}
+	parentRel := path.Dir(req.Path)
+	resolve := uint64(unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS)
+	parentFD, err := unix.Openat2(s.rootFD, parentRel, &unix.OpenHow{
+		Flags:   uint64(unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC),
+		Resolve: resolve,
+	})
+	if err != nil {
+		return -1, err
+	}
+	defer unix.Close(parentFD)
+	if err := ensureReplaceable(parentFD, base); err != nil {
+		return -1, err
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return -1, err
+	}
+	tmp := ".airlock-tmp-" + hex.EncodeToString(rnd[:])
+	mode := req.Mode & 0o7777
+	if mode == 0 {
+		mode = 0o644
+	}
+	beneath := uint64(unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS)
+	tmpFD, err := unix.Openat2(parentFD, tmp, &unix.OpenHow{
+		Flags:   uint64(unix.O_WRONLY | unix.O_CREAT | unix.O_EXCL | unix.O_CLOEXEC | unix.O_NOFOLLOW),
+		Mode:    uint64(mode),
+		Resolve: beneath,
+	})
+	if err != nil {
+		return -1, err
+	}
+	cleanupTmp := func() {
+		_ = unix.Close(tmpFD)
+		tmpFD = -1
+		_ = unix.Unlinkat(parentFD, tmp, 0)
+	}
+	if err := copyFdAll(dataFd, tmpFD); err != nil {
+		cleanupTmp()
+		return -1, err
+	}
+	if err := unix.Fsync(tmpFD); err != nil {
+		cleanupTmp()
+		return -1, err
+	}
+	if err := unix.Fchmod(tmpFD, mode); err != nil {
+		cleanupTmp()
+		return -1, err
+	}
+	if err := unix.Close(tmpFD); err != nil {
+		_ = unix.Unlinkat(parentFD, tmp, 0)
+		return -1, err
+	}
+	tmpFD = -1
+	if err := unix.Renameat2(parentFD, tmp, parentFD, base, 0); err != nil {
+		_ = unix.Unlinkat(parentFD, tmp, 0)
+		return -1, err
+	}
+	_ = unix.Fsync(parentFD)
+	return unix.Openat2(parentFD, base, &unix.OpenHow{
+		Flags:   uint64(unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW),
+		Resolve: beneath,
+	})
+}
+
+// ensureReplaceable rejects replacing directories, symlinks (NO_SYMLINKS
+// semantics) or special files while allowing a new or existing regular file.
+func ensureReplaceable(parentFD int, base string) error {
+	var st unix.Stat_t
+	err := unix.Fstatat(parentFD, base, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG:
+		return nil
+	case unix.S_IFLNK:
+		return unix.ELOOP
+	case unix.S_IFDIR:
+		return unix.EISDIR
+	default:
+		return unix.EACCES
+	}
 }
 
 func errnoCode(en unix.Errno) string {

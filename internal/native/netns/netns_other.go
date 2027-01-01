@@ -10,11 +10,6 @@ import (
 
 var ErrUnavailable = errors.New("netns: only supported on Linux")
 
-type Config struct {
-	CIDR      string
-	ProxyPort int
-}
-
 type Attachment struct {
 	SandboxID string
 	HostIf    string

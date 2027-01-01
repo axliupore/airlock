@@ -6,17 +6,18 @@ package rootfs
 import "errors"
 
 type Config struct {
-	Lower             []string
-	Upper             string
-	Work              string
-	Merged            string
-	ShimPath          string
-	OverlayPreMounted bool
-	Hostname          string
-	DevShmSizeBytes   int64
-	DefaultUID        uint32
-	DefaultGID        uint32
-	MaskPaths         []string
+	Lower               []string
+	Upper               string
+	Work                string
+	Merged              string
+	ShimPath            string
+	OverlayPreMounted   bool
+	Hostname            string
+	DevShmSizeBytes     int64
+	DefaultUID          uint32
+	DefaultGID          uint32
+	MaskPaths           []string
+	AllowDegradedMounts bool
 }
 
 func PrepareUpper(upper string, baseUID, baseGID, userUID, userGID int) error {

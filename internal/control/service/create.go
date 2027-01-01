@@ -84,7 +84,7 @@ func (s *Service) CreateSandbox(ctx context.Context, p store.Principal, idempKey
 		}
 		return CreateSandboxResult{Response: resp, Raw: raw, Status: http.StatusCreated}, nil
 	}
-	state, status, stored, err := s.claimIdempotency(ctx, p.TenantID, idempKey)
+	state, status, stored, claimID, err := s.claimIdempotency(ctx, p.TenantID, idempKey)
 	if err != nil {
 		return CreateSandboxResult{}, err
 	}
@@ -95,23 +95,34 @@ func (s *Service) CreateSandbox(ctx context.Context, p store.Principal, idempKey
 		if status == 0 {
 			status = http.StatusCreated
 		}
+		// The stored response was captured with a short-lived sandbox token;
+		// re-mint a fresh one so a retry hours later does not receive an
+		// already-expired token.
+		if resp.ID != "" {
+			if tok, _, terr := s.IssueSandboxTokenFor(p.TenantID, resp.ID, "api:"+p.KeyID); terr == nil {
+				resp.SandboxToken = tok
+				if raw, merr := json.Marshal(resp); merr == nil {
+					stored = raw
+				}
+			}
+		}
 		return CreateSandboxResult{Response: resp, Raw: stored, Status: status, Replayed: true}, nil
 	case idemInProgress:
 		return CreateSandboxResult{}, &APIError{Status: http.StatusConflict, Code: "idempotency_in_progress", Message: "a request with this Idempotency-Key is still in progress", RetryAfter: 1}
 	}
 	resp, err := s.createOnce(ctx, p, req)
 	if err != nil {
-		_ = s.finishIdempotency(ctx, p.TenantID, idempKey, 0, nil, true)
+		_ = s.finishIdempotency(ctx, p.TenantID, idempKey, 0, nil, true, claimID)
 		return CreateSandboxResult{}, err
 	}
 	raw, err := json.Marshal(resp)
 	if err != nil {
-		_ = s.finishIdempotency(ctx, p.TenantID, idempKey, 0, nil, true)
+		_ = s.finishIdempotency(ctx, p.TenantID, idempKey, 0, nil, true, claimID)
 		return CreateSandboxResult{}, err
 	}
-	if err := s.finishIdempotency(ctx, p.TenantID, idempKey, http.StatusCreated, raw, false); err != nil {
+	if err := s.finishIdempotency(ctx, p.TenantID, idempKey, http.StatusCreated, raw, false, claimID); err != nil {
 		// The sandbox exists; do not fail creation because of bookkeeping.
-		_ = s.finishIdempotency(ctx, p.TenantID, idempKey, http.StatusCreated, raw, false)
+		_ = s.finishIdempotency(ctx, p.TenantID, idempKey, http.StatusCreated, raw, false, claimID)
 	}
 	return CreateSandboxResult{Response: resp, Raw: raw, Status: http.StatusCreated}, nil
 }
@@ -124,24 +135,25 @@ const (
 	idemInProgress
 )
 
-func (s *Service) claimIdempotency(ctx context.Context, tenant, key string) (idemStatus, int, []byte, error) {
+func (s *Service) claimIdempotency(ctx context.Context, tenant, key string) (idemStatus, int, []byte, string, error) {
 	now := s.now()
+	claimID := randomID("idem_", 12)
 	tx, err := s.Store.Pool.Begin(ctx)
 	if err != nil {
-		return 0, 0, nil, err
+		return 0, 0, nil, "", err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	tag, err := tx.Exec(ctx, `INSERT INTO idempotency_keys (tenant_id, key, state, created_at, updated_at, expires_at)
-		VALUES ($1,$2,'pending',$3,$3,$4) ON CONFLICT (tenant_id, key) DO NOTHING`,
-		tenant, key, now, now.Add(s.Config.IdempotencyTTL))
+	tag, err := tx.Exec(ctx, `INSERT INTO idempotency_keys (tenant_id, key, state, created_at, updated_at, expires_at, claim_id)
+		VALUES ($1,$2,'pending',$3,$3,$4,$5) ON CONFLICT (tenant_id, key) DO NOTHING`,
+		tenant, key, now, now.Add(s.Config.IdempotencyTTL), claimID)
 	if err != nil {
-		return 0, 0, nil, err
+		return 0, 0, nil, "", err
 	}
 	if tag.RowsAffected() == 1 {
 		if err := tx.Commit(ctx); err != nil {
-			return 0, 0, nil, err
+			return 0, 0, nil, "", err
 		}
-		return idemClaimed, 0, nil, nil
+		return idemClaimed, 0, nil, claimID, nil
 	}
 	var state string
 	var created, expires time.Time
@@ -150,7 +162,7 @@ func (s *Service) claimIdempotency(ctx context.Context, tenant, key string) (ide
 	err = tx.QueryRow(ctx, `SELECT state, created_at, expires_at, response, status_code FROM idempotency_keys
 		WHERE tenant_id=$1 AND key=$2 FOR UPDATE`, tenant, key).Scan(&state, &created, &expires, &response, &status)
 	if err != nil {
-		return 0, 0, nil, err
+		return 0, 0, nil, "", err
 	}
 	if state == "done" && expires.After(now) {
 		_ = tx.Rollback(ctx)
@@ -158,33 +170,39 @@ func (s *Service) claimIdempotency(ctx context.Context, tenant, key string) (ide
 		if status != nil {
 			code = *status
 		}
-		return idemReplay, code, response, nil
+		return idemReplay, code, response, "", nil
 	}
 	if state == "pending" && now.Sub(created) < s.Config.IdempotencyPendingTimeout {
 		_ = tx.Rollback(ctx)
-		return idemInProgress, 0, nil, nil
+		return idemInProgress, 0, nil, "", nil
 	}
 	// expired or stale pending: reclaim atomically.
 	_, err = tx.Exec(ctx, `UPDATE idempotency_keys SET state='pending', response=NULL, status_code=NULL,
-		created_at=$3, updated_at=$3, expires_at=$4 WHERE tenant_id=$1 AND key=$2`,
-		tenant, key, now, now.Add(s.Config.IdempotencyTTL))
+		created_at=$3, updated_at=$3, expires_at=$4, claim_id=$5 WHERE tenant_id=$1 AND key=$2`,
+		tenant, key, now, now.Add(s.Config.IdempotencyTTL), claimID)
 	if err != nil {
-		return 0, 0, nil, err
+		return 0, 0, nil, "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, 0, nil, err
+		return 0, 0, nil, "", err
 	}
-	return idemClaimed, 0, nil, nil
+	return idemClaimed, 0, nil, claimID, nil
 }
 
-func (s *Service) finishIdempotency(ctx context.Context, tenant, key string, status int, response []byte, expire bool) error {
+// finishIdempotency only updates the row if this request still owns the
+// claim (state=pending and claim_id equals the fencing token returned when
+// the claim was taken). A slow first request whose claim was reclaimed by a
+// newer one therefore cannot clobber the newer response.
+func (s *Service) finishIdempotency(ctx context.Context, tenant, key string, status int, response []byte, expire bool, claimID string) error {
 	now := s.now()
 	if expire {
-		_, err := s.Store.Pool.Exec(ctx, `UPDATE idempotency_keys SET state='expired', updated_at=$3 WHERE tenant_id=$1 AND key=$2 AND state='pending'`, tenant, key, now)
+		_, err := s.Store.Pool.Exec(ctx, `UPDATE idempotency_keys SET state='expired', updated_at=$4
+			WHERE tenant_id=$1 AND key=$2 AND state='pending' AND claim_id=$3`, tenant, key, claimID, now)
 		return err
 	}
 	_, err := s.Store.Pool.Exec(ctx, `UPDATE idempotency_keys SET state='done', status_code=$3, response=$4, updated_at=$5, expires_at=$6
-		WHERE tenant_id=$1 AND key=$2`, tenant, key, status, response, now, now.Add(s.Config.IdempotencyTTL))
+		WHERE tenant_id=$1 AND key=$2 AND state='pending' AND claim_id=$7`,
+		tenant, key, status, response, now, now.Add(s.Config.IdempotencyTTL), claimID)
 	return err
 }
 
@@ -298,12 +316,11 @@ func (s *Service) createOnce(ctx context.Context, p store.Principal, req CreateS
 	if err := s.checkQuotaTx(ctx, tx, p.TenantID, res); err != nil {
 		return SandboxResponse{}, err
 	}
-	reservationID := randomID("qres_", 8)
-	dims, _ := json.Marshal(quotaDims{Sandboxes: 1, VCPUMilli: res.CPUMilli, MemoryBytes: res.MemoryBytes})
-	if _, err := tx.Exec(ctx, `INSERT INTO quota_reservations (id, tenant_id, kind, dimensions, expires_at, created_at) VALUES ($1,$2,'create',$3,$4,$5)`,
-		reservationID, p.TenantID, dims, now.Add(s.Config.ReservationTTL), now); err != nil {
-		return SandboxResponse{}, err
-	}
+	// No separate quota reservation row is inserted: the sandbox row is
+	// created in this same transaction with state='creating', and quota
+	// admission counts active sandboxes (including creating). A reservation
+	// row here would double-count every in-flight create until it finalized.
+	reservationID := ""
 	sel, err := scheduler.SelectFromDB(ctx, tx, req.Template, res, now)
 	if err != nil {
 		if errors.Is(err, scheduler.ErrNoCapacity) {
@@ -394,6 +411,8 @@ func boolStr(b bool) string {
 }
 
 func (s *Service) failCreate(ctx context.Context, id, tenantID, template, reservationID string, epoch int64, cause error) {
+	ctx, cancel := cleanupCtx(ctx)
+	defer cancel()
 	s.Metrics.Inc("airlock_sandbox_create_total", "Sandbox create attempts", obsLabels("template", template, "result", "error"))
 	tx, err := s.Store.Pool.Begin(ctx)
 	if err != nil {
@@ -405,12 +424,6 @@ func (s *Service) failCreate(ctx context.Context, id, tenantID, template, reserv
 	_, _ = tx.Exec(ctx, `DELETE FROM quota_reservations WHERE id=$1`, reservationID)
 	_ = store.InsertAudit(ctx, tx, tenantID, id, "sandbox_create_failed", "control", map[string]any{"error": cause.Error()})
 	_ = tx.Commit(ctx)
-}
-
-type quotaDims struct {
-	Sandboxes   int64 `json:"sandboxes"`
-	VCPUMilli   int64 `json:"vcpu_milli"`
-	MemoryBytes int64 `json:"memory_bytes"`
 }
 
 func (s *Service) checkQuotaTx(ctx context.Context, tx pgx.Tx, tenantID string, res runtime.Resources) error {
@@ -637,9 +650,10 @@ type TokenResponse struct {
 	ExecURL      string    `json:"exec_url"`
 }
 
-// IssueToken renews a sandbox token for a live sandbox (no requester subject).
+// IssueToken renews a sandbox token for a live sandbox without a requester
+// principal; a service subject is used so four-eyes checks stay meaningful.
 func (s *Service) IssueToken(ctx context.Context, tenantID, id string) (TokenResponse, error) {
-	return s.issueToken(ctx, tenantID, id, "")
+	return s.issueToken(ctx, tenantID, id, defaultSandboxSubject)
 }
 
 // IssueTokenFor renews a sandbox token carrying the requesting API key.
@@ -663,6 +677,9 @@ func (s *Service) issueToken(ctx context.Context, tenantID, id, subject string) 
 	}
 	if endpoint == "" {
 		return TokenResponse{}, &APIError{Status: http.StatusServiceUnavailable, Code: "worker_unavailable", Message: "sandbox worker endpoint unavailable"}
+	}
+	if subject == "" {
+		subject = defaultSandboxSubject
 	}
 	tok, exp, err := s.IssueSandboxTokenFor(tenantID, id, subject)
 	if err != nil {

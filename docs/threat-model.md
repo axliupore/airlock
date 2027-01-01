@@ -2,7 +2,7 @@
 
 This document states what Airlock defends against, where the trust boundaries
 are, and what is explicitly out of scope. It is updated alongside the
-redteam suite (`redteam/README.md`, 27 automated cases) and deployment docs.
+redteam suite (`redteam/README.md`, 47 automated cases) and deployment docs.
 
 ## 1. Attacker model
 
@@ -66,15 +66,15 @@ Client / agent / MCP ── API key scopes ──> airlockd (control plane)
 
 | Threat | Control | Evidence |
 |---|---|---|
-| Host file/process access | rootfs only + pivot_root/chroot + pid/mount/userns + masked `/proc` + Landlock + file API `RESOLVE_IN_ROOT`/no magic links | redteam 05,06,11,12,20,27 |
-| Privilege escalation | userns uid_map, no host root mapping, CapEff=0, NoNewPrivs=1, seccomp blocks setuid/capset/mount/unshare/clone-ns | redteam 07,08,24 |
-| Dangerous syscalls | seccomp deny list (`io_uring`, bpf, perf, keyctl, userfaultfd, ptrace, open_by_handle_at, …) + clone3 ENOSYS / arg filters | redteam 05,07–10,13,14 |
+| Host file/process access | rootfs only + pivot_root/chroot + pid/mount/userns + masked `/proc` + Landlock (ABI >= 3, fail-closed, includes REFER/TRUNCATE) + file API `RESOLVE_IN_ROOT`/no magic links/no symlinks on writes, writes confined to configured writable trees + init/shim non-dumpable (no `/proc/1/mem` hijack) + root overlay `nosuid,nodev` + snapshot tar validation and digest verification | redteam 05,06,11,12,20,27,46,47 |
+| Privilege escalation | userns uid_map, no host root mapping, CapEff=0, ambient caps cleared, NoNewPrivs=1, seccomp blocks setuid/capset/mount/unshare/clone-ns | redteam 07,08,24 |
+| Dangerous syscalls | seccomp deny list (`io_uring`, bpf, perf, keyctl, userfaultfd, ptrace, open_by_handle_at, …) + clone3 forced ENOSYS whenever the namespace arg filter is on + unknown syscall names rejected | redteam 05,07–10,13,14 |
 | Resource exhaustion | cgroup v2 CPU/memory/pids + per-exec child cgroup OOM group kill, pids.max fork-bomb containment, loop/tmpfs hard disk quota, output truncation, timeouts | redteam 01–04,22; worker hardening/leak tests |
-| Network egress | none mode has no default route; proxy mode veth + nftables only allows host proxy port, drops direct public/private; proxy SSRF/DNS checks | redteam 15–18; worker network tests |
+| Network egress | none mode has no default route; proxy mode uses per-worker nft table/veth names, allows only the proxy port toward the worker's own CIDR, drops direct public/private; proxy SSRF/DNS checks, hard shared day-scoped byte budget, TLS CONNECT SNI must equal the allowlisted CONNECT host (non-TLS CONNECT rejected unless explicitly enabled) | redteam 15–18; worker network tests; egress unit tests |
 | Data exfiltration | egress allowlist, credential/exfil static hard-deny + policy, approval workflow, audit/metrics | redteam 17,19,25; guardrail eval |
 | Prompt injection into agent | deterministic guardrails + approval + agent output filter (untrusted data wrapper, pattern neutralization) | redteam 25; agent tests; guardrail eval |
 | Resource leaks / crash residue | GC/Reconcile/leases/fencing; `Destroy` removes cgroup/state/mount/veth/loop; worker restart GC | redteam 23,26; chaos worker kill; leak 500 |
-| Unauthorized API use | API keys hashed, scopes, tenant isolation, short-lived Ed25519 sandbox/internal/worker tokens, epoch fencing | control integration tests; E2E |
+| Unauthorized API use | API keys hashed, scopes (`sandbox:rw`, `policy:write`, `approval:write`, `audit:read`, `admin`), tenant isolation, short-lived Ed25519 sandbox/internal/worker tokens, per-worker enrollment secret for re-registration, epoch fencing, `/metrics` admin-only by default | control integration tests; E2E |
 
 ## 4. Residual risks and known limitations
 
@@ -99,14 +99,21 @@ Client / agent / MCP ── API key scopes ──> airlockd (control plane)
 5. **Egress allowlisted exfiltration**: any allowed host can receive data.
    The proxy meters bytes and emits audit events (redteam 19) but does not
    inspect content. Keep allowlists minimal. Direct egress is blocked by
-   netns/nftables in proxy mode; `none` mode has no default route.
+   netns/nftables in proxy mode; `none` mode has no default route. HTTPS
+   CONNECT is bound to the requested host by requiring a matching TLS SNI
+   (the proxy does not terminate TLS, so it cannot inspect the TLS payload);
+   non-TLS CONNECT is denied unless a policy explicitly opts in. The daily
+   byte cap is enforced atomically per sandbox on one worker proxy; the
+   tenant-wide cap across multiple workers is reconciled through
+   `usage_daily` events and can transiently overshoot by one event batch.
 6. **Filesystem snapshots**: snapshot/fork restores the overlay upper layer
    only (filesystem-level consistency after freeze+syncfs); it does **not**
    save process memory, open sockets, or application transactions. Databases
    may need application-level quiescing. Snapshot extraction uses a shared
    snapshot UID mapped into each sandbox userns (container uid 65536) so forks
    with distinct host UID ranges can copy-up from the shared read-only lower
-   layer; cache directories are worker-local and purged on delete/reconcile.
+   layer; cache directories are worker-local (0700, root-only) and purged on
+   delete/reconcile. Snapshot downloads are SHA-256 verified before install.
 7. **Guardrails are not a boundary**: static rules/eval set are incomplete
    (4 known missed malicious samples in `guardrail-eval.md`; variable
    concatenation and interpreter-logic persistence evade static rules). The
@@ -115,18 +122,29 @@ Client / agent / MCP ── API key scopes ──> airlockd (control plane)
    File content is not semantically reviewed; a compromised agent can issue
    commands that look benign. Use approvals (`approval:write` scope,
    `require_distinct_approver` for role separation) and review audit/decisions.
+   Approval hashes bind the full referenced script content (up to the worker
+   file limit) and are re-verified immediately before exec; scripts that
+   cannot be bound/read are rejected rather than approved with a sentinel.
 8. **Agent application layer**: the sandbox cannot stop an agent that is
    tricked into making a legal allowlisted request. The demo agent wraps tool
    outputs as untrusted data and removes common injection patterns, but this
    is defense-in-depth, not a guarantee; host applications must apply their
    own confirmation/filtering for sensitive actions and restrict API scopes.
 9. **Auth/transport**: API keys are bearer tokens; TLS is enforced by airlockd
-   refusing plaintext on non-loopback bind unless cert/key are supplied.
-   Scopes are coarse (`sandbox:rw`, `approval:write`, `audit:read`, `admin`).
-   Key rotation/revocation is supported via DB but no SSO/OIDC in v0.1.
-10. **Redteam scope**: the 27 automated tests cover DESIGN 6.8 concrete
-    attempts; they are self-tests, not a proof of security. Cases requiring
-    kernel features skip loudly when unavailable.
+   refusing plaintext on non-loopback bind (including wildcard binds) unless
+   cert/key are supplied. Scopes are `sandbox:rw`, `policy:write`,
+   `approval:write`, `audit:read`, `admin`; tenant policy/guardrail/egress
+   allowlist writes require `policy:write`, and global policies require
+   `admin`. `/metrics` requires an admin key unless `--metrics-public` is set.
+   Worker re-registration requires its per-worker enrollment secret (returned
+   once; stored 0600 in `--enrollment-secret-file`, defaulting to a file
+   under `--state-dir`) in addition to the bootstrap token. Use a persistent
+   secret file/state dir, or the worker will need its DB row cleared after a
+   reboot that wipes the secret. Key rotation/revocation is supported via DB
+   but no SSO/OIDC in v0.1.
+10. **Redteam scope**: the 47 automated tests cover DESIGN 6.8 concrete
+    attempts plus hardening cases 28-47; they are self-tests, not a proof of
+    security. Cases requiring kernel features skip loudly when unavailable.
 11. **SSRF/DNS**: proxy validates all resolved A/AAAA and pins the dialed IP;
     rebinding tests cover records that change between/inside answers. A
     compromised DNS server or allowed host redirecting to internal resources
@@ -147,9 +165,10 @@ Client / agent / MCP ── API key scopes ──> airlockd (control plane)
 
 ## 6. Verification pointers
 
-- `go run ./tools/evalguard --evalset guardrail/evalset/ --out docs/guardrail-eval.md` — guardrail metrics with Wilson 95% CIs (malicious miss 4/150 = 2.7%, benign FPR 2/100 = 2.0%, injection bypass 0/20).
-- `go test ./redteam/... -tags=integration -v` — 45/45 pass in the documented
-  privileged Linux test environment (`redteam/README.md`).
+- `go run ./tools/evalguard --evalset guardrail/evalset/ --out docs/guardrail-eval.md` — guardrail metrics with Wilson 95% CIs (malicious miss 4/150 = 2.7%, benign FPR 2/100 = 2.0%, prompt-injection-in-command category miss 0/20; the latter is a category coverage number, not a prompt-injection resistance claim, and the eval does not exercise the LLM reviewer).
+- `go test ./redteam/... -tags=integration -v` — 47/47 passed in the documented
+  privileged Linux test environment (`redteam/README.md`), including hardening
+  cases 46-47.
 - `./tools/chaos/run.sh` — worker/init/proxy kill, disk, DB disconnect, CP crash
   recovery, 500x leak test.
 - `./benchmarks/run.sh --out benchmarks/results.json`, `./benchmarks/fork/run.sh`.

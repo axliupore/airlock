@@ -48,7 +48,7 @@ func TestLoadDirValidateAndRender(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := sb.String()
-	for _, want := range []string{"Wilson", "95%", "Malicious miss rate", "Benign false-positive rate", "Prompt-injection bypass rate"} {
+	for _, want := range []string{"Wilson", "95%", "Malicious miss rate", "Benign false-positive rate", "Prompt-injection-in-command category miss rate"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report missing %q", want)
 		}

@@ -237,7 +237,40 @@ type Worker struct {
 	UpdatedAt     time.Time       `json:"updated_at"`
 }
 
-// RegisterWorker upserts a worker on bootstrap registration.
+// WorkerEnrollmentHash returns the stored enrollment-secret hash for id.
+func (s *Store) WorkerEnrollmentHash(ctx context.Context, id string) (string, error) {
+	var hash string
+	err := s.Pool.QueryRow(ctx, `SELECT COALESCE(enrollment_secret_hash,'') FROM workers WHERE id=$1`, id).Scan(&hash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return hash, err
+}
+
+// CreateWorker inserts a new worker row and its enrollment-secret hash. It
+// fails with ErrConflict when the id already exists (insert-only, so a
+// concurrent first registration cannot overwrite another worker's endpoint).
+func (s *Store) CreateWorker(ctx context.Context, w Worker, secretHash string) error {
+	if w.ID == "" || w.Endpoint == "" {
+		return errors.New("store: worker id and endpoint required")
+	}
+	if len(w.Capacity) == 0 {
+		w.Capacity = json.RawMessage(`{}`)
+	}
+	tag, err := s.Pool.Exec(ctx, `INSERT INTO workers (id, endpoint, version, capacity, state, last_heartbeat, enrollment_secret_hash)
+		VALUES ($1,$2,$3,$4,'online',now(),$5) ON CONFLICT (id) DO NOTHING`,
+		w.ID, w.Endpoint, w.Version, w.Capacity, secretHash)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// RegisterWorker upserts a worker that has already authenticated with its
+// enrollment secret. The enrollment hash is not modified here.
 func (s *Store) RegisterWorker(ctx context.Context, w Worker) (Worker, error) {
 	if w.ID == "" || w.Endpoint == "" {
 		return Worker{}, errors.New("store: worker id and endpoint required")
@@ -252,6 +285,18 @@ func (s *Store) RegisterWorker(ctx context.Context, w Worker) (Worker, error) {
 		RETURNING id, endpoint, version, capacity, warm, usage, last_heartbeat, state, created_at, updated_at`,
 		w.ID, w.Endpoint, w.Version, w.Capacity)
 	return scanWorker(row)
+}
+
+// SetWorkerEnrollmentHash binds (or rotates) a worker's enrollment secret.
+func (s *Store) SetWorkerEnrollmentHash(ctx context.Context, id, secretHash string) error {
+	tag, err := s.Pool.Exec(ctx, `UPDATE workers SET enrollment_secret_hash=$2, updated_at=now() WHERE id=$1 AND enrollment_secret_hash=''`, id, secretHash)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 func scanWorker(row pgx.Row) (Worker, error) {
@@ -375,12 +420,6 @@ func (s *Store) ActiveSandboxCounts(ctx context.Context) (map[[2]string]int, err
 		out[[2]string{template, tier}] = n
 	}
 	return out, rows.Err()
-}
-
-// isUniqueViolation reports a Postgres unique_violation.
-func isUniqueViolation(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
 // TrimAndHash returns a truncated command preview and sha256 hash for audit.

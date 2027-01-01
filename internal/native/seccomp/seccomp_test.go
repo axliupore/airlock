@@ -336,3 +336,59 @@ func TestArchTables(t *testing.T) {
 		t.Error("unsupported arch should fail")
 	}
 }
+
+func TestClone3CannotBypassNamespaceFilter(t *testing.T) {
+	for _, arch := range []Arch{ArchAMD64, ArchARM64} {
+		t.Run(arch.Name, func(t *testing.T) {
+			// Deny-mode profile that forgets to mention clone3 must still get
+			// ENOSYS on clone3 when namespace filtering is enabled.
+			prof := Profile{Mode: ModeDeny, DefaultAction: "allow", Rules: map[string]string{"mount": "errno:EPERM"}}
+			ins, err := Compile(prof, arch)
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			if got := evalData(t, ins, arch, "clone3", [6]uint64{}); got != Errno(38) {
+				t.Errorf("deny-mode clone3 action=0x%x, want ENOSYS", got)
+			}
+			// An explicit allow for clone3 is overridden for the same reason.
+			prof.Rules["clone3"] = "allow"
+			ins, err = Compile(prof, arch)
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			if got := evalData(t, ins, arch, "clone3", [6]uint64{}); got != Errno(38) {
+				t.Errorf("explicit allow clone3 action=0x%x, want ENOSYS", got)
+			}
+			// Allow-mode profile that lists clone3 still gets ENOSYS.
+			allow := AllowProfile([]string{"read", "write", "close", "execve", "exit_group", "clone", "clone3", "ioctl", "socket", "futex", "mmap", "rt_sigaction"})
+			ins, err = Compile(allow, arch)
+			if err != nil {
+				t.Fatalf("Compile allow: %v", err)
+			}
+			if got := evalData(t, ins, arch, "clone3", [6]uint64{}); got != Errno(38) {
+				t.Errorf("allow-mode clone3 action=0x%x, want ENOSYS", got)
+			}
+			// With the clone filter disabled, an explicit rule is honored.
+			disabled := false
+			allow.ArgFilters.CloneNamespaces = &disabled
+			ins, err = Compile(allow, arch)
+			if err != nil {
+				t.Fatalf("Compile allow disabled: %v", err)
+			}
+			if got := evalData(t, ins, arch, "clone3", [6]uint64{}); got != RetAllow {
+				t.Errorf("clone3 with filter disabled action=0x%x, want ALLOW", got)
+			}
+		})
+	}
+}
+
+func TestUnknownSyscallNamesAreRejected(t *testing.T) {
+	prof := DefaultDenyProfile()
+	prof.Rules["definitely_not_a_syscall"] = "errno:EPERM"
+	if err := prof.Validate(); err == nil {
+		t.Error("Validate accepted an unknown syscall name")
+	}
+	if _, err := Compile(prof, ArchAMD64); err == nil {
+		t.Error("Compile accepted an unknown syscall name (would fail open)")
+	}
+}

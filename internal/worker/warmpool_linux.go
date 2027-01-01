@@ -197,6 +197,7 @@ func (m *Manager) createWarm(ctx context.Context, tmpl *Template) (*nativeSandbo
 		resources:    res,
 		uidSlot:      -1,
 		warm:         true,
+		warmID:       id,
 		active:       make(map[string]*nativeExec),
 		pending:      make(map[string]*pendingExec),
 		pendingFiles: make(map[string]chan fileResp),
@@ -249,11 +250,13 @@ func (sb *nativeSandbox) claim(ctx context.Context, spec runtime.Spec, res runti
 	sb.mu.Unlock()
 
 	if oldSess != nil {
-		if err := oldSess.RemoveEmpty(); err != nil {
-			// Leftover warm cgroup is cleaned by Manager.GC later; it has no
-			// processes left because init moved to sb-<id>/init.
-			log.Printf("worker: warm claim %s: old cgroup cleanup: %v", spec.ID, err)
-		}
+		// The init process now lives in sb-<id>/init, but its cgroup
+		// namespace still pins sb-warm-* as its root. Keep the old session
+		// tracked and remove it after the claimed sandbox (and its
+		// cgroupns) is gone.
+		sb.mu.Lock()
+		sb.staleSessions = append(sb.staleSessions, oldSess)
+		sb.mu.Unlock()
 	}
 
 	if err := sb.attachNetwork(ctx); err != nil {

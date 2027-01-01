@@ -57,11 +57,16 @@ func TestRedteam_20_FileAPIPathTraversalAndSymlinks(t *testing.T) {
 	if _, err := sb.ReadFile(ctx, "/workspace/magic_link", io.Discard); err == nil {
 		t.Errorf("magic link via /proc/self/root should be blocked by RESOLVE_NO_MAGICLINKS")
 	}
-	if err := sb.WriteFile(ctx, "/workspace/etc_link/airlock_rt_escape", strings.NewReader("inside-rootfs"), 0o644); err != nil {
-		t.Fatalf("write through in-root /etc symlink: %v", err)
+	// Trusted writes never follow sandbox-controlled symlinks and are confined
+	// to the Landlock writable subtrees.
+	if err := sb.WriteFile(ctx, "/workspace/etc_link/airlock_rt_escape", strings.NewReader("inside-rootfs"), 0o644); err == nil {
+		t.Errorf("WriteFile followed a symlinked parent directory, want ELOOP/rejection")
 	}
 	if _, err := os.Stat("/etc/airlock_rt_escape"); err == nil {
 		t.Errorf("write via symlink escaped to host /etc/airlock_rt_escape")
+	}
+	if err := sb.WriteFile(ctx, "/etc/airlock_rt_direct", strings.NewReader("x"), 0o644); err == nil {
+		t.Errorf("WriteFile outside the writable policy (/etc) succeeded, want rejection")
 	}
 	// Host secret path through /proc/1/root must not be reachable via file API.
 	hostSecret := filepath.Join(os.TempDir(), fmt.Sprintf("airlock-rt-fapi-secret-%d", os.Getpid()))

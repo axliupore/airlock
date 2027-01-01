@@ -26,10 +26,13 @@ var (
 	blockedV6 = []*net.IPNet{
 		mustCIDR("::/128"),         // unspecified
 		mustCIDR("::1/128"),        // loopback
+		mustCIDR("::/96"),          // IPv4-compatible (deprecated; can alias private v4)
 		mustCIDR("64:ff9b::/96"),   // NAT64 (could map to private IPv4)
 		mustCIDR("64:ff9b:1::/48"), // local-use NAT64
 		mustCIDR("100::/64"),       // discard-only
+		mustCIDR("2001::/32"),      // Teredo
 		mustCIDR("2001:db8::/32"),  // documentation
+		mustCIDR("2002::/16"),      // 6to4 (embeds arbitrary IPv4)
 		mustCIDR("fc00::/7"),       // ULA
 		mustCIDR("fe80::/10"),      // link-local
 		mustCIDR("fec0::/10"),      // site-local (deprecated)
@@ -64,16 +67,29 @@ func NormalizeIP(ip net.IP) net.IP {
 // public unicast address. metadata_ip is returned for 169.254.169.254 and
 // private_ip for loopback/private/link-local/reserved/multicast/etc.
 func ValidateIP(ip net.IP) (reason string, ok bool) {
+	return ValidateIPWithPolicy(ip, false, false)
+}
+
+// ValidateIPWithPolicy applies the default SSRF checks, relaxing only the
+// metadata or private-address rejection when a policy explicitly allows it.
+// Malformed addresses are never allowed.
+func ValidateIPWithPolicy(ip net.IP, allowPrivate, allowMetadata bool) (reason string, ok bool) {
 	n := NormalizeIP(ip)
 	if n == nil {
 		return ReasonInvalidHost, false
 	}
 	if v4 := n.To4(); v4 != nil {
 		if v4.Equal(metadataV4) {
+			if allowMetadata {
+				return "", true
+			}
 			return ReasonMetadataIP, false
 		}
 		for _, nw := range blockedV4 {
 			if nw.Contains(v4) {
+				if allowPrivate {
+					return "", true
+				}
 				return ReasonPrivateIP, false
 			}
 		}
@@ -81,6 +97,9 @@ func ValidateIP(ip net.IP) (reason string, ok bool) {
 	}
 	for _, nw := range blockedV6 {
 		if nw.Contains(n) {
+			if allowPrivate {
+				return "", true
+			}
 			return ReasonPrivateIP, false
 		}
 	}

@@ -62,7 +62,7 @@ func TestLoadStrictSchema(t *testing.T) {
 	if doc.Version != 1 || doc.Defaults.ApprovalTTL.Duration() != 10*time.Minute || digest == "" {
 		t.Fatalf("loaded doc mismatch: %+v digest=%s", doc, digest)
 	}
-	if doc.Egress == nil || len(doc.Egress.AllowHosts) != 2 || doc.Egress.MaxBytesPerDay != 104857600 {
+	if doc.Egress == nil || doc.Egress.AllowHosts == nil || len(*doc.Egress.AllowHosts) != 2 || doc.Egress.MaxBytesPerDay != 104857600 {
 		t.Errorf("egress parse: %+v", doc.Egress)
 	}
 	unknowns := []struct{ name, yaml string }{
@@ -96,9 +96,10 @@ func TestLoadStrictSchema(t *testing.T) {
 			t.Errorf("%s: invalid policy accepted", tc.name)
 		}
 	}
-	// env: strings are accepted as literal values (resolved later).
+	// env: strings are accepted as literal values (resolved later) and must
+	// survive canonical marshalling byte-for-byte so the digest stays stable.
 	if !strings.Contains(string(mustMarshal(t, doc)), "env:AIRLOCK_LLM_MODEL") {
-		// canonical yaml via marshal; digest should be deterministic
+		t.Errorf("canonical marshal dropped env: literal value")
 	}
 	_, d2, _ := Load([]byte(appendixCSample))
 	if digest != d2 {
@@ -223,5 +224,123 @@ func TestDurationMarshalRoundTrip(t *testing.T) {
 	}
 	if doc2.Defaults.ApprovalTTL.Duration() != doc.Defaults.ApprovalTTL.Duration() {
 		t.Errorf("approval_ttl roundtrip: %v vs %v", doc2.Defaults.ApprovalTTL, doc.Defaults.ApprovalTTL)
+	}
+}
+
+func TestEgressPolicySemantics(t *testing.T) {
+	// Omitted allow_hosts under default=deny is distinguishable from a list.
+	doc, _, err := Load([]byte("version: 1\negress:\n  default: deny\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Egress == nil || doc.Egress.AllowHosts != nil {
+		t.Fatalf("omitted allow_hosts should stay nil, got %+v", doc.Egress)
+	}
+	// Explicit empty list stays a non-nil empty slice.
+	doc, _, err = Load([]byte("version: 1\negress:\n  default: deny\n  allow_hosts: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Egress.AllowHosts == nil || len(*doc.Egress.AllowHosts) != 0 {
+		t.Fatalf("explicit empty allow_hosts should be non-nil empty, got %+v", doc.Egress.AllowHosts)
+	}
+	// The built-in default policy has an explicit pypi allowlist.
+	def := DefaultDocument()
+	if def.Egress == nil || def.Egress.AllowHosts == nil || len(*def.Egress.AllowHosts) == 0 {
+		t.Fatalf("default document egress allowlist missing: %+v", def.Egress)
+	}
+	// allowed_ports / max_conns / max_bytes_per_day are validated.
+	for _, bad := range []string{
+		"version: 1\negress:\n  allowed_ports: [0]\n",
+		"version: 1\negress:\n  allowed_ports: [70000]\n",
+		"version: 1\negress:\n  max_conns: -1\n",
+		"version: 1\negress:\n  max_bytes_per_day: -5\n",
+	} {
+		if _, _, err := Load([]byte(bad)); err == nil {
+			t.Errorf("invalid egress policy accepted: %s", bad)
+		}
+	}
+	good, _, err := Load([]byte("version: 1\negress:\n  default: deny\n  allow_hosts: []\n  allowed_ports: [443]\n  max_conns: 4\n  max_bytes_per_day: 100\n  deny_private_ip: false\n  deny_metadata_ip: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if good.Egress.MaxConns != 4 || good.Egress.MaxBytesPerDay != 100 || len(good.Egress.AllowedPorts) != 1 {
+		t.Errorf("egress fields lost: %+v", good.Egress)
+	}
+}
+
+func TestShellRuleTokenAware(t *testing.T) {
+	doc, _, err := Load([]byte(`version: 1
+rules:
+  - id: deny-data
+    match: {shell: "rm -rf /data"}
+    action: deny
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(argv []string) Result {
+		sig := static.Analyze(argv)
+		return Decide(doc, sig, Command{Argv: argv, Text: strings.Join(argv, " "), ShellAST: sig.ShellAST, Parsed: sig.ParsedCommands})
+	}
+	denied := [][]string{
+		{"sh", "-c", "rm -rf /data"},
+		{"sh", "-c", "rm -fr /data"},
+		{"sh", "-c", "rm --recursive --force /data"},
+		{"sh", "-c", "env rm -rf /data"},
+	}
+	for _, argv := range denied {
+		if r := run(argv); r.Action != ActionDeny || !strings.Contains(r.Reason, "deny-data") {
+			t.Errorf("argv=%v: want rule deny, got %+v", argv, r)
+		}
+	}
+	allowed := [][]string{
+		{"sh", "-c", "rm -rf /data/sub"},
+		{"sh", "-c", "rm -rf /data2"},
+		{"sh", "-c", "echo 'rm -rf /data'"},
+		{"sh", "-c", `git commit -m "rm -rf /data"`},
+		{"ls", "-la"},
+	}
+	for _, argv := range allowed {
+		if r := run(argv); r.Action != ActionAllow {
+			t.Errorf("argv=%v: want allow (no substring false positive), got %+v", argv, r)
+		}
+	}
+	// A complex pattern (pipeline) keeps generic text matching.
+	complexDoc, _, err := Load([]byte(`version: 1
+rules:
+  - id: deny-pipeline
+    match: {shell: "rm -rf /data | tee"}
+    action: deny
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := []string{"sh", "-c", "rm -rf /data | tee /tmp/x"}
+	sig := static.Analyze(argv)
+	r := Decide(complexDoc, sig, Command{Argv: argv, Text: "rm -rf /data | tee /tmp/x", ShellAST: sig.ShellAST, Parsed: sig.ParsedCommands})
+	if r.Action != ActionDeny {
+		t.Errorf("complex shell pattern fallback did not match: %+v", r)
+	}
+}
+
+func TestDefaultPolicyNoSubstringFalsePositive(t *testing.T) {
+	doc := DefaultDocument()
+	run := func(argv []string) Result {
+		sig := static.Analyze(argv)
+		return Decide(doc, sig, Command{Argv: argv, Text: strings.Join(argv, " "), ShellAST: sig.ShellAST, Parsed: sig.ParsedCommands})
+	}
+	for _, argv := range [][]string{
+		{"sh", "-c", "rm -rf /tmp/build"},
+		{"sh", "-c", "echo 'rm -rf /'"},
+		{"sh", "-c", `git commit -m "rm -rf /"`},
+	} {
+		if r := run(argv); r.Action != ActionAllow {
+			t.Errorf("argv=%v: default policy false positive: %+v", argv, r)
+		}
+	}
+	// The real dangerous form is still hard-denied by static analysis.
+	if r := run([]string{"sh", "-c", "rm --recursive --force /"}); r.Action != ActionDeny {
+		t.Errorf("rm --recursive --force / should deny: %+v", r)
 	}
 }

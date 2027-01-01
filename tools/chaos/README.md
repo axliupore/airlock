@@ -5,7 +5,7 @@ macOS/Windows, direct root on Linux with `AIRLOCK_TEST_STATE_BASE` on ext4).
 
 | Fault | Automated coverage | Expected convergence |
 |---|---|---|
-| `kill -9` worker process | `TestChaosWorkerKillAndRestartGC` (`internal/worker`) | Restart manager GC removes stale sandbox dirs, `sb-*` cgroups, host `airlock-*` veths, loop backing files and orphan init processes; quota slots reusable |
+| `kill -9` worker process | `TestChaosWorkerKillAndRestartGC` (`internal/worker`) | Restart manager GC removes stale sandbox dirs, `sb-*` cgroups, host per-worker `al<tag>-*` veths, loop backing files and orphan init processes; quota slots reusable |
 | `kill -9` sandbox init | `TestRedteam_23_KillInitCleansUp` | PID namespace teardown kills descendants; `Destroy` removes cgroup/state/mounts; new sandbox works |
 | `kill -9` / stop egress proxy | `TestChaosProxyStopAndRestart` | Sandbox egress fails while local exec stays healthy; restarting proxy restores egress without restarting sandbox |
 | Disk full / hard limit | `TestRedteam_03_DiskHardLimit` | loop ext4 size fixed; writes hit `ENOSPC`; host disk bounded |

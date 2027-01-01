@@ -119,6 +119,15 @@ func defaultTestRes() rt.Resources {
 	}
 }
 
+// warmTestRes returns resources that can be served from the warm pool: the
+// disk size is left unset so it resolves to the same template/default disk the
+// warm container was created with (warm claims require an exact disk match).
+func warmTestRes() rt.Resources {
+	res := defaultTestRes()
+	res.DiskBytes = 0
+	return res
+}
+
 func newTestManager(t testing.TB, opts ...func(*Config)) *Manager {
 	t.Helper()
 	requireIntegrationEnv(t)

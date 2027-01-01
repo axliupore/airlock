@@ -5,6 +5,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -65,6 +66,16 @@ func TestGuardrailApprovalsDecisionsAuditAndPolicy(t *testing.T) {
 	status, _, _ = doReq(t, http.MethodGet, env.api.URL+"/v1/policies", nil, authKey(readOnlyKey))
 	if status != http.StatusOK {
 		t.Errorf("sandbox:rw should be able to read tenant policy, status=%d", status)
+	}
+	// Writing tenant policy (guardrails, approval rules, egress allowlist)
+	// must require policy:write, not the routine sandbox:rw scope.
+	status, _, body = doReq(t, http.MethodPut, env.api.URL+"/v1/policies", []byte(`{"version":1}`),
+		authKey(readOnlyKey), withHeader("Content-Type", "application/json"))
+	if status != http.StatusForbidden {
+		t.Errorf("sandbox:rw must not be able to write tenant policy, status=%d body=%s", status, body)
+	}
+	if code, _, _, _ := decodeError(t, body); code != "insufficient_scope" {
+		t.Errorf("policy write with sandbox:rw code=%q want insufficient_scope", code)
 	}
 	// Unknown YAML key must be rejected (strict schema).
 	badPolicy := []byte("version: 1\ndefaults:\n  require_distinct_approver: true\n  typo_key: 1\n")
@@ -343,7 +354,9 @@ func TestGuardrailApprovalsDecisionsAuditAndPolicy(t *testing.T) {
 		BaseURL: llmSrv.URL, Model: "mock", Timeout: time.Second,
 		Cache: llm.NewMemoryCache(time.Hour), CacheEnabled: true, Metrics: obs.NewRegistry(),
 	})
-	policyLLM := []byte("version: 1\ndefaults:\n  require_distinct_approver: true\n  approval_ttl: 10m\n  llm_review:\n    enabled: true\n    model: mock\n    base_url: http://mock\n    on_error: require_approval\n")
+	// The policy's base_url/model now override the process-level LLM client
+	// config, so point the policy at the fake LLM server.
+	policyLLM := []byte(fmt.Sprintf("version: 1\ndefaults:\n  require_distinct_approver: true\n  approval_ttl: 10m\n  llm_review:\n    enabled: true\n    model: mock\n    base_url: %s\n    on_error: require_approval\n", llmSrv.URL))
 	status, _, body = doReq(t, http.MethodPut, env.api.URL+"/v1/policies", policyLLM,
 		authKey(env.apiKey), withHeader("Content-Type", "application/yaml"))
 	if status != http.StatusOK {

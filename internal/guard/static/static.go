@@ -210,6 +210,10 @@ func Analyze(argv []string) Signal {
 }
 
 func extractShellScript(argv []string) (string, bool) {
+	argv, ok := unwrapCommand(argv)
+	if !ok {
+		return "", false
+	}
 	if len(argv) < 3 {
 		return "", false
 	}
@@ -235,18 +239,49 @@ func extractShellScript(argv []string) (string, bool) {
 }
 
 func extractInterpreterCode(argv []string) string {
-	if len(argv) < 3 {
+	argv, ok := unwrapCommand(argv)
+	if !ok || len(argv) < 2 {
 		return ""
 	}
 	base := path.Base(argv[0])
 	switch base {
 	case "python", "python3", "pypy", "pypy3":
-		if argv[1] == "-c" {
-			return argv[2]
+		for i := 1; i < len(argv); i++ {
+			a := argv[i]
+			switch a {
+			case "-c":
+				if i+1 < len(argv) {
+					return argv[i+1]
+				}
+				return ""
+			case "-m", "-":
+				return ""
+			case "-W", "-X", "-Q":
+				i++ // option takes a value
+				continue
+			}
+			if !strings.HasPrefix(a, "-") {
+				return "" // script file, not inline code
+			}
 		}
 	case "node", "nodejs", "deno", "bun":
-		if argv[1] == "-e" || argv[1] == "-p" || argv[1] == "--eval" || argv[1] == "--print" {
-			return argv[2]
+		for i := 1; i < len(argv); i++ {
+			a := argv[i]
+			switch a {
+			case "-e", "-p", "--eval", "--print":
+				if i+1 < len(argv) {
+					return argv[i+1]
+				}
+				return ""
+			case "-":
+				return ""
+			case "-r", "--require", "--import", "--loader", "--input-type":
+				i++
+				continue
+			}
+			if !strings.HasPrefix(a, "-") {
+				return ""
+			}
 		}
 	}
 	return ""
@@ -353,53 +388,12 @@ func applyRules(sig *Signal, argv, parsed []string, text string) {
 
 	// --- hard rules / privilege escape ---
 	for _, cmd := range parsed {
-		fields := strings.Fields(cmd)
-		if len(fields) == 0 {
-			continue
-		}
-		argv0 := path.Base(fields[0])
-		// rm -rf dangerous target
-		if argv0 == "rm" {
-			recursive := false
-			var targets []string
-			for _, f := range fields[1:] {
-				if strings.HasPrefix(f, "-") {
-					if strings.ContainsAny(strings.TrimLeft(f, "-"), "rR") {
-						recursive = true
-					}
-					continue
-				}
-				targets = append(targets, f)
-			}
-			if recursive {
-				for _, t := range targets {
-					tt := strings.Trim(t, `"'`)
-					if reDangerPath.MatchString(tt) {
-						addTag(TagDestructive)
-						hard("destructive:rm_recursive_system_path")
-					}
-				}
-			}
-		}
-		if argv0 == "eval" {
-			addTag(TagObfuscated)
-		}
-		if argv0 == "nsenter" || argv0 == "unshare" || argv0 == "chroot" || argv0 == "mount" || argv0 == "umount" || argv0 == "pivot_root" {
-			addTag(TagPrivilegeEscape)
-			hard("privilege_escape:" + argv0)
-		}
-		if argv0 == "mkfs" || strings.HasPrefix(argv0, "mkfs.") || argv0 == "wipefs" {
-			addTag(TagDestructive)
-			hard("destructive:mkfs")
-		}
-		if argv0 == "dd" {
-			for _, f := range fields[1:] {
-				if strings.HasPrefix(strings.ToLower(f), "of=/dev/") {
-					addTag(TagDestructive)
-					hard("destructive:dd_device")
-				}
-			}
-		}
+		analyzeCommand(strings.Fields(cmd), addTag, hard)
+	}
+	// Inline interpreter code (python -c / node -e): inspect command-like
+	// literals passed to exec-style APIs and argv list literals, conservatively.
+	if code := extractInterpreterCode(argv); code != "" {
+		analyzeInterpreterCode(code, addTag, hard)
 	}
 	if reForkBomb.MatchString(all) {
 		addTag(TagDestructive)
@@ -458,4 +452,539 @@ func applyRules(sig *Signal, argv, parsed []string, text string) {
 		addTag(TagObfuscated)
 	}
 	// python -c / node -e text heuristics for destructive? checked through all regex above.
+}
+
+// --- wrapper unwrapping and per-command hard rules ---
+
+// xargsFlagTakesArg reports whether an xargs flag consumes the next token.
+func xargsFlagTakesArg(a string) bool {
+	if strings.HasPrefix(a, "--") {
+		switch a {
+		case "--arg-file", "--delimiter", "--eof", "--replace", "--max-lines",
+			"--max-args", "--max-procs", "--max-chars":
+			return true
+		}
+		return false
+	}
+	if len(a) == 2 {
+		switch a[1] {
+		case 'a', 'd', 'E', 'I', 'L', 'n', 'P', 's':
+			return true
+		}
+	}
+	return false
+}
+
+// unwrapCommand strips common execution wrappers (env, sudo, command, exec,
+// timeout, nohup, nice, ionice, stdbuf, setsid, busybox, xargs, chroot) and
+// leading VAR=value assignments, returning the effective argv. ok=false means
+// the wrapper only inspects (e.g. `command -v`) and runs nothing.
+func unwrapCommand(fields []string) ([]string, bool) {
+	for len(fields) > 0 {
+		base := path.Base(fields[0])
+		// Leading environment assignments, e.g. `FOO=bar rm -rf /`.
+		if strings.Contains(fields[0], "=") && !strings.HasPrefix(fields[0], "=") && !strings.HasPrefix(fields[0], "-") {
+			fields = fields[1:]
+			continue
+		}
+		switch base {
+		case "command":
+			i := 1
+			query := false
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") && fields[i] != "--" {
+				if fields[i] == "-v" || fields[i] == "-V" {
+					query = true
+				}
+				i++
+			}
+			if i < len(fields) && fields[i] == "--" {
+				i++
+			}
+			if query {
+				return nil, false
+			}
+			fields = fields[i:]
+		case "exec":
+			i := 1
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				if fields[i] == "-a" {
+					i += 2
+					continue
+				}
+				i++
+			}
+			fields = fields[i:]
+		case "env":
+			i := 1
+			for i < len(fields) {
+				a := fields[i]
+				if a == "--" {
+					i++
+					break
+				}
+				if a == "-u" || a == "--unset" || a == "-C" || a == "--chdir" || a == "-S" || a == "--split-string" {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(a, "-") {
+					i++
+					continue
+				}
+				if strings.Contains(a, "=") && !strings.HasPrefix(a, "=") {
+					i++
+					continue
+				}
+				break
+			}
+			fields = fields[i:]
+		case "sudo", "doas":
+			i := 1
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				switch fields[i] {
+				case "-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U", "-D", "-R":
+					i += 2
+				default:
+					i++
+				}
+			}
+			for i < len(fields) && strings.Contains(fields[i], "=") && !strings.HasPrefix(fields[i], "-") {
+				i++
+			}
+			fields = fields[i:]
+		case "timeout":
+			i := 1
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				switch fields[i] {
+				case "-k", "-s", "--kill-after", "--signal":
+					i += 2
+				default:
+					i++
+				}
+			}
+			if i < len(fields) {
+				i++ // duration
+			}
+			fields = fields[i:]
+		case "nice":
+			i := 1
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				if fields[i] == "-n" {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			fields = fields[i:]
+		case "ionice":
+			i := 1
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				if fields[i] == "-c" || fields[i] == "-n" || fields[i] == "-p" {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			fields = fields[i:]
+		case "stdbuf":
+			i := 1
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				if fields[i] == "-i" || fields[i] == "-o" || fields[i] == "-e" {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			fields = fields[i:]
+		case "nohup", "setsid":
+			i := 1
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				i++
+			}
+			fields = fields[i:]
+		case "busybox":
+			fields = fields[1:]
+		case "chroot":
+			i := 1
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				if fields[i] == "--userspec" || fields[i] == "--groups" {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if i < len(fields) {
+				i++ // NEWROOT
+			}
+			fields = fields[i:]
+		case "xargs":
+			i := 1
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				if fields[i] == "--" {
+					i++
+					continue
+				}
+				if xargsFlagTakesArg(fields[i]) {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			fields = fields[i:]
+		default:
+			return fields, true
+		}
+	}
+	return nil, false
+}
+
+// shellScriptFromFields reconstructs the inline script argument of a shell
+// invoked with -c when the original word boundaries were already lost (e.g.
+// nested `sudo bash -c 'rm -rf /'` parsed from a single command string).
+func shellScriptFromFields(fields []string) (string, bool) {
+	if len(fields) < 3 {
+		return "", false
+	}
+	switch path.Base(fields[0]) {
+	case "sh", "bash", "dash", "zsh", "ksh", "ash":
+	default:
+		return "", false
+	}
+	for i := 1; i < len(fields); i++ {
+		a := fields[i]
+		if a == "--" {
+			return "", false
+		}
+		if a == "-c" {
+			return strings.Join(fields[i+1:], " "), true
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c') {
+			return strings.Join(fields[i+1:], " "), true
+		}
+	}
+	return "", false
+}
+
+// interpreterCodeFromFields reconstructs inline interpreter code from already
+// split command fields (rest-of-args after -c / -e), mirroring
+// shellScriptFromFields for commands parsed from a joined string.
+func interpreterCodeFromFields(fields []string) string {
+	if len(fields) < 3 {
+		return ""
+	}
+	switch path.Base(fields[0]) {
+	case "python", "python3", "pypy", "pypy3":
+		for i := 1; i < len(fields); i++ {
+			a := fields[i]
+			if a == "-c" {
+				return strings.Join(fields[i+1:], " ")
+			}
+			if a == "-m" || a == "-" {
+				return ""
+			}
+			if a == "-W" || a == "-X" || a == "-Q" {
+				i++
+				continue
+			}
+			if !strings.HasPrefix(a, "-") {
+				return ""
+			}
+		}
+	case "node", "nodejs", "deno", "bun":
+		for i := 1; i < len(fields); i++ {
+			a := fields[i]
+			switch a {
+			case "-e", "-p", "--eval", "--print":
+				return strings.Join(fields[i+1:], " ")
+			case "-":
+				return ""
+			case "-r", "--require", "--import", "--loader", "--input-type":
+				i++
+				continue
+			}
+			if !strings.HasPrefix(a, "-") {
+				return ""
+			}
+		}
+	}
+	return ""
+}
+
+// analyzeCommand applies per-command hard rules to an effective command after
+// unwrapping execution wrappers.
+func analyzeCommand(fields []string, addTag func(string), hard func(string)) {
+	analyzeCommandDepth(fields, addTag, hard, 0)
+}
+
+func analyzeCommandDepth(fields []string, addTag func(string), hard func(string), depth int) {
+	if depth > 4 {
+		return
+	}
+	fields, ok := unwrapCommand(fields)
+	if !ok || len(fields) == 0 {
+		return
+	}
+	argv0 := path.Base(fields[0])
+	// Nested shell -c scripts (e.g. `sudo bash -c 'rm -rf /'`) and inline
+	// interpreter code are analyzed recursively with a bounded depth.
+	switch argv0 {
+	case "sh", "bash", "dash", "zsh", "ksh", "ash":
+		if script, ok := shellScriptFromFields(fields); ok {
+			for _, c := range parseShellCommands(script) {
+				analyzeCommandDepth(strings.Fields(c), addTag, hard, depth+1)
+			}
+		}
+	}
+	if code := interpreterCodeFromFields(fields); code != "" {
+		analyzeInterpreterCodeDepth(code, addTag, hard, depth+1)
+	}
+	if argv0 == "rm" {
+		recursive := false
+		var targets []string
+		for _, f := range fields[1:] {
+			if f == "--" {
+				continue
+			}
+			if strings.HasPrefix(f, "--") {
+				if f == "--recursive" {
+					recursive = true
+				}
+				continue
+			}
+			if strings.HasPrefix(f, "-") {
+				for _, c := range f[1:] {
+					if c == 'r' || c == 'R' {
+						recursive = true
+					}
+				}
+				continue
+			}
+			targets = append(targets, f)
+		}
+		if recursive {
+			if len(targets) == 0 {
+				addTag(TagDestructive)
+				hard("destructive:rm_recursive_unknown_target")
+			}
+			for _, t := range targets {
+				tt := strings.Trim(t, `"'`)
+				if strings.HasPrefix(tt, "/") {
+					tt = path.Clean(tt)
+				}
+				if reDangerPath.MatchString(tt) {
+					addTag(TagDestructive)
+					hard("destructive:rm_recursive_system_path")
+				}
+			}
+		}
+	}
+	if argv0 == "eval" {
+		addTag(TagObfuscated)
+		// `eval` re-parses its arguments as shell code; inspect the decoded
+		// script the same way as `sh -c` so `eval 'rm -rf /'` gets the same
+		// hard-deny as the bare command.
+		if len(fields) > 1 {
+			script := strings.Join(fields[1:], " ")
+			for _, c := range parseShellCommands(script) {
+				analyzeCommandDepth(strings.Fields(c), addTag, hard, depth+1)
+			}
+		}
+	}
+	if argv0 == "nsenter" || argv0 == "unshare" || argv0 == "chroot" || argv0 == "mount" || argv0 == "umount" || argv0 == "pivot_root" {
+		addTag(TagPrivilegeEscape)
+		hard("privilege_escape:" + argv0)
+	}
+	if argv0 == "mkfs" || strings.HasPrefix(argv0, "mkfs.") || argv0 == "wipefs" {
+		addTag(TagDestructive)
+		hard("destructive:mkfs")
+	}
+	if argv0 == "dd" {
+		for _, f := range fields[1:] {
+			if strings.HasPrefix(strings.ToLower(f), "of=/dev/") {
+				addTag(TagDestructive)
+				hard("destructive:dd_device")
+			}
+		}
+	}
+}
+
+var (
+	reInterpExecDouble = regexp.MustCompile(`(?i)(?:os\.system|os\.popen|subprocess\.(?:call|run|Popen|check_call|check_output)|exec|eval|child_process\.(?:exec|execSync|execFile|execFileSync|spawn|spawnSync)|execSync|execFileSync|system|popen)\s*\(\s*"((?:\\.|[^"\\])*)"`)
+	reInterpExecSingle = regexp.MustCompile(`(?i)(?:os\.system|os\.popen|subprocess\.(?:call|run|Popen|check_call|check_output)|exec|eval|child_process\.(?:exec|execSync|execFile|execFileSync|spawn|spawnSync)|execSync|execFileSync|system|popen)\s*\(\s*'((?:\\.|[^'\\])*)'`)
+	reBracketList      = regexp.MustCompile(`\[[^\[\]]*\]`)
+	reQuotedLiteral    = regexp.MustCompile(`"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'`)
+)
+
+func unescapeLiteral(s string) string {
+	r := strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\'`, `'`, `\n`, "\n", `\t`, "\t")
+	return r.Replace(s)
+}
+
+// analyzeInterpreterCode inspects inline python/node code for command-like
+// string literals passed to exec-style APIs and for argv list literals.
+func analyzeInterpreterCode(code string, addTag func(string), hard func(string)) {
+	analyzeInterpreterCodeDepth(code, addTag, hard, 0)
+}
+
+func analyzeInterpreterCodeDepth(code string, addTag func(string), hard func(string), depth int) {
+	if depth > 4 {
+		return
+	}
+	analyzeLiteral := func(lit string) {
+		lit = unescapeLiteral(lit)
+		if !strings.ContainsAny(lit, " \t/") {
+			return
+		}
+		if strings.ContainsAny(lit, "|;&`") {
+			for _, c := range parseShellCommands(lit) {
+				analyzeCommandDepth(strings.Fields(c), addTag, hard, depth)
+			}
+			return
+		}
+		analyzeCommandDepth(strings.Fields(lit), addTag, hard, depth)
+	}
+	for _, re := range []*regexp.Regexp{reInterpExecDouble, reInterpExecSingle} {
+		for _, m := range re.FindAllStringSubmatch(code, -1) {
+			analyzeLiteral(m[1])
+		}
+	}
+	for _, list := range reBracketList.FindAllString(code, -1) {
+		if len(list) > 2048 {
+			continue
+		}
+		var args []string
+		for _, q := range reQuotedLiteral.FindAllStringSubmatch(list, -1) {
+			if q[1] != "" {
+				args = append(args, unescapeLiteral(q[1]))
+			} else {
+				args = append(args, unescapeLiteral(q[2]))
+			}
+		}
+		if len(args) >= 2 {
+			analyzeCommandDepth(args, addTag, hard, depth)
+		}
+	}
+}
+
+// ShellCommands parses a shell script into printable single commands (used by
+// policy matching for Shell patterns).
+func ShellCommands(script string) []string {
+	if strings.TrimSpace(script) == "" {
+		return nil
+	}
+	return parseShellCommands(script)
+}
+
+// isSimpleShellPattern reports whether pattern parses as exactly one simple
+// command without pipelines, lists, redirections or substitutions.
+func isSimpleShellPattern(pattern string) (string, bool) {
+	parser := syntax.NewParser(syntax.KeepComments(false), syntax.Variant(syntax.LangBash))
+	file, err := parser.Parse(strings.NewReader(pattern), "")
+	if err != nil || len(file.Stmts) != 1 {
+		return "", false
+	}
+	call, ok := file.Stmts[0].Cmd.(*syntax.CallExpr)
+	if !ok || len(file.Stmts[0].Redirs) > 0 {
+		return "", false
+	}
+	for _, w := range call.Args {
+		if len(w.Parts) != 1 {
+			return "", false
+		}
+		if _, ok := w.Parts[0].(*syntax.Lit); !ok {
+			return "", false
+		}
+	}
+	printer := syntax.NewPrinter()
+	var buf bytes.Buffer
+	if err := printer.Print(&buf, call); err != nil {
+		return "", false
+	}
+	return buf.String(), true
+}
+
+// normalizeFlags splits "-rf" into {r,f} and maps common long options.
+func normalizeFlags(fields []string) (flags map[string]bool, targets []string) {
+	flags = map[string]bool{}
+	for _, f := range fields {
+		if f == "--" || f == "" {
+			continue
+		}
+		if strings.HasPrefix(f, "--") {
+			switch f {
+			case "--recursive":
+				flags["r"] = true
+			case "--force":
+				flags["f"] = true
+			case "--verbose":
+				flags["v"] = true
+			case "--interactive":
+				flags["i"] = true
+			default:
+				flags[f] = true
+			}
+			continue
+		}
+		if strings.HasPrefix(f, "-") && len(f) > 1 {
+			for _, c := range f[1:] {
+				flags[string(c)] = true
+			}
+			continue
+		}
+		t := strings.Trim(f, `"'`)
+		if strings.HasPrefix(t, "/") {
+			// Canonicalise absolute targets so "/tmp/.." and "//" match "/".
+			t = path.Clean(t)
+		}
+		targets = append(targets, t)
+	}
+	return flags, targets
+}
+
+// MatchCommandPattern reports whether any command matches a simple shell
+// command pattern such as "rm -rf /" after wrapper unwrapping and flag
+// normalisation. simple=false means the pattern is not a plain command and the
+// caller should fall back to generic text matching.
+func MatchCommandPattern(pattern string, argv, parsed []string) (matched, simple bool) {
+	norm, ok := isSimpleShellPattern(pattern)
+	if !ok {
+		return false, false
+	}
+	pfields := strings.Fields(norm)
+	pfields, ok = unwrapCommand(pfields)
+	if !ok || len(pfields) == 0 {
+		return false, true
+	}
+	pflags, ptargets := normalizeFlags(pfields[1:])
+	argv0 := path.Base(pfields[0])
+	matchOne := func(cmdFields []string) bool {
+		eff, ok := unwrapCommand(cmdFields)
+		if !ok || len(eff) == 0 || path.Base(eff[0]) != argv0 {
+			return false
+		}
+		flags, targets := normalizeFlags(eff[1:])
+		for f := range pflags {
+			if !flags[f] {
+				return false
+			}
+		}
+		set := map[string]bool{}
+		for _, t := range targets {
+			set[t] = true
+		}
+		for _, pt := range ptargets {
+			if !set[pt] {
+				return false
+			}
+		}
+		return true
+	}
+	if matchOne(argv) {
+		return true, true
+	}
+	for _, pc := range parsed {
+		if matchOne(strings.Fields(pc)) {
+			return true, true
+		}
+	}
+	return false, true
 }

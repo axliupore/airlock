@@ -2,9 +2,13 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -15,17 +19,105 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// validateWorkerEndpoint enforces a strict base URL: http(s), a host, no
+// userinfo/query/fragment, and no path beyond "/". Worker endpoints are used
+// as CP RPC targets, so arbitrary URLs must be rejected at registration.
+func validateWorkerEndpoint(raw string) (string, error) {
+	if raw == "" || len(raw) > 2048 {
+		return "", errors.New("worker endpoint is empty or too long")
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f {
+			return "", errors.New("worker endpoint contains whitespace/control characters")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("worker endpoint is not a valid URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", errors.New("worker endpoint scheme must be http or https")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", errors.New("worker endpoint must include a host")
+	}
+	if u.User != nil {
+		return "", errors.New("worker endpoint must not include userinfo")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("worker endpoint must not include a query or fragment")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", errors.New("worker endpoint must not include a path")
+	}
+	return strings.TrimRight(raw, "/"), nil
+}
+
+func hashEnrollmentSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
 // RegisterWorker handles POST /internal/workers/register (bootstrap auth is
-// performed by the API layer using the shared worker_token).
+// performed by the API layer using the shared worker_token). Re-registering an
+// existing worker ID requires that worker's enrollment secret so a holder of
+// the shared bootstrap token cannot hijack another worker's ID and redirect
+// CP->worker traffic.
 func (s *Service) RegisterWorker(ctx context.Context, req execsvc.RegisterRequest) (execsvc.RegisterResponse, error) {
 	if strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.Endpoint) == "" {
 		return execsvc.RegisterResponse{}, errBadRequest("invalid_request", "worker id and endpoint are required")
 	}
+	if len(req.ID) > 128 {
+		return execsvc.RegisterResponse{}, errBadRequest("invalid_request", "worker id is too long")
+	}
+	endpoint, err := validateWorkerEndpoint(req.Endpoint)
+	if err != nil {
+		return execsvc.RegisterResponse{}, errBadRequest("invalid_worker_endpoint", err.Error())
+	}
+	req.Endpoint = endpoint
 	if len(req.Capacity) == 0 {
 		req.Capacity = json.RawMessage(`{}`)
 	}
-	if _, err := s.Store.RegisterWorker(ctx, store.Worker{ID: req.ID, Endpoint: req.Endpoint, Version: req.Version, Capacity: req.Capacity}); err != nil {
-		return execsvc.RegisterResponse{}, err
+	worker := store.Worker{ID: req.ID, Endpoint: req.Endpoint, Version: req.Version, Capacity: req.Capacity}
+	existingHash, herr := s.Store.WorkerEnrollmentHash(ctx, req.ID)
+	var newSecret, secretHash string
+	switch {
+	case errors.Is(herr, store.ErrNotFound):
+		newSecret = randomID("wsec_", 32)
+		secretHash = hashEnrollmentSecret(newSecret)
+		if err := s.Store.CreateWorker(ctx, worker, secretHash); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return execsvc.RegisterResponse{}, errForbidden("worker_enrollment_required", "worker id was registered concurrently; retry with its enrollment secret")
+			}
+			return execsvc.RegisterResponse{}, err
+		}
+	case herr != nil:
+		return execsvc.RegisterResponse{}, herr
+	case existingHash == "":
+		// Legacy worker row created before enrollment binding existed: bind a
+		// secret now and return it once so the worker can persist it.
+		newSecret = randomID("wsec_", 32)
+		secretHash = hashEnrollmentSecret(newSecret)
+		if _, err := s.Store.RegisterWorker(ctx, worker); err != nil {
+			return execsvc.RegisterResponse{}, err
+		}
+		if err := s.Store.SetWorkerEnrollmentHash(ctx, req.ID, secretHash); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return execsvc.RegisterResponse{}, errForbidden("worker_enrollment_required", "worker id was registered concurrently; retry with its enrollment secret")
+			}
+			return execsvc.RegisterResponse{}, err
+		}
+	default:
+		if req.Secret == "" {
+			return execsvc.RegisterResponse{}, errForbidden("worker_enrollment_required", "worker enrollment secret is required to re-register an existing worker id")
+		}
+		got := hashEnrollmentSecret(req.Secret)
+		if subtle.ConstantTimeCompare([]byte(got), []byte(existingHash)) != 1 {
+			return execsvc.RegisterResponse{}, errForbidden("worker_enrollment_mismatch", "worker enrollment secret does not match")
+		}
+		if _, err := s.Store.RegisterWorker(ctx, worker); err != nil {
+			return execsvc.RegisterResponse{}, err
+		}
 	}
 	tok, exp, err := s.IssueWorkerToken(req.ID)
 	if err != nil {
@@ -34,6 +126,7 @@ func (s *Service) RegisterWorker(ctx context.Context, req execsvc.RegisterReques
 	_ = store.InsertAudit(ctx, s.Store.Pool, "", "", "worker_registered", "worker:"+req.ID, map[string]any{"endpoint": req.Endpoint, "version": req.Version})
 	return execsvc.RegisterResponse{
 		WorkerID: req.ID, InternalToken: tok, ExpiresAt: exp, PublicKey: s.PublicKeyBase64(),
+		EnrollmentSecret: newSecret,
 	}, nil
 }
 
@@ -135,6 +228,25 @@ func (s *Service) ReconcileWorker(ctx context.Context, workerID string, req exec
 	// ready). Also mark creating sandboxes the worker reports as failed.
 	for id, r := range rowsMap {
 		actual, ok := req.Sandboxes[id]
+		if r.state == "stopping" && !ok {
+			// The worker no longer has the sandbox: finalize the delete and
+			// release its lease so it cannot strand in stopping forever.
+			var tenantID string
+			err := tx.QueryRow(ctx, `UPDATE sandboxes SET state='stopped',
+				exit_reason = CASE WHEN COALESCE(exit_reason,'')='' THEN 'reconcile_stopping' ELSE exit_reason END,
+				destroyed_at = COALESCE(destroyed_at, now()), updated_at = now()
+				WHERE id=$1 AND state='stopping' RETURNING tenant_id`, id).Scan(&tenantID)
+			if err == nil {
+				if _, derr := tx.Exec(ctx, `DELETE FROM leases WHERE sandbox_id=$1`, id); derr != nil {
+					return execsvc.ReconcileResponse{}, derr
+				}
+				_ = store.InsertAudit(ctx, tx, tenantID, id, "sandbox_destroyed", "reconcile", map[string]any{"reason": "reconcile_stopping"})
+				delete(rowsMap, id)
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return execsvc.ReconcileResponse{}, err
+			}
+			continue
+		}
 		if !ok || r.epoch == 0 || actual.Epoch != r.epoch {
 			continue
 		}
@@ -244,12 +356,16 @@ func (s *Service) RecordExec(ctx context.Context, workerID string, rec execsvc.E
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id=$1 AND tenant_id=$2)`, rec.SandboxID, rec.TenantID).Scan(&exists); err != nil {
+	var sbTenant, sbWorker string
+	err = tx.QueryRow(ctx, `SELECT tenant_id, COALESCE(worker_id,'') FROM sandboxes WHERE id=$1`, rec.SandboxID).Scan(&sbTenant, &sbWorker)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errForbidden("sandbox_forbidden", "sandbox does not belong to this worker")
+	}
+	if err != nil {
 		return err
 	}
-	if !exists {
-		return errBadRequest("invalid_request", "sandbox does not belong to tenant")
+	if sbTenant != rec.TenantID || sbWorker != workerID {
+		return errForbidden("sandbox_forbidden", "sandbox does not belong to this worker or tenant")
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO execs (id, sandbox_id, tenant_id, cmd_preview, cmd_hash, tty, decision_id,
 		started_at, ended_at, exit_code, exit_reason, usage)
@@ -378,7 +494,7 @@ func (s *Service) Reap(ctx context.Context) (ReapReport, error) {
 	// TTL-expired sandboxes -> destroy via worker (force on failure so lease
 	// expiry/lost worker still converges).
 	rows, err := s.Store.Pool.Query(ctx, `SELECT id, tenant_id FROM sandboxes
-		WHERE state IN ('ready','running') AND expires_at IS NOT NULL AND expires_at < $1`, now)
+		WHERE state IN ('ready','running','stopping') AND expires_at IS NOT NULL AND expires_at < $1`, now)
 	if err != nil {
 		return rep, err
 	}
@@ -399,6 +515,28 @@ func (s *Service) Reap(ctx context.Context) (ReapReport, error) {
 		}
 	}
 
+	// Stopping sandboxes whose worker delete failed (non-force DELETE returns
+	// 502 and leaves state=stopping) are retried and finalized after
+	// StoppingTimeout. Without this they would hold quota forever because
+	// heartbeats keep renewing their lease.
+	if stopRows, serr := s.Store.Pool.Query(ctx, `SELECT id, tenant_id FROM sandboxes
+		WHERE state='stopping' AND updated_at < $1`, now.Add(-s.Config.StoppingTimeout)); serr == nil {
+		type stopping struct{ id, tenant string }
+		var stops []stopping
+		for stopRows.Next() {
+			var st stopping
+			if err := stopRows.Scan(&st.id, &st.tenant); err == nil {
+				stops = append(stops, st)
+			}
+		}
+		stopRows.Close()
+		for _, st := range stops {
+			if _, err := s.destroySandbox(ctx, st.tenant, st.id, true, "stopping_timeout", "reconcile"); err == nil {
+				rep.TTLDestroyed = append(rep.TTLDestroyed, st.id)
+			}
+		}
+	}
+
 	tag, err := s.Store.Pool.Exec(ctx, `DELETE FROM quota_reservations WHERE expires_at < now()`)
 	if err == nil {
 		rep.ReservationsReaped = tag.RowsAffected()
@@ -412,11 +550,44 @@ func (s *Service) Reap(ctx context.Context) (ReapReport, error) {
 	} else {
 		return rep, err
 	}
-	atag, err := s.Store.Pool.Exec(ctx, `UPDATE approvals SET status='expired' WHERE status='pending' AND expires_at IS NOT NULL AND expires_at < now()`)
-	if err == nil {
-		rep.ApprovalsExpired = atag.RowsAffected()
-	} else {
-		return rep, err
+	{
+		tx, err := s.Store.Pool.Begin(ctx)
+		if err != nil {
+			return rep, err
+		}
+		rows, err := tx.Query(ctx, `UPDATE approvals SET status='expired'
+			WHERE status='pending' AND expires_at IS NOT NULL AND expires_at < now()
+			RETURNING id, tenant_id, COALESCE(sandbox_id,'')`)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return rep, err
+		}
+		type expiredApproval struct{ id, tenant, sandbox string }
+		var expired []expiredApproval
+		for rows.Next() {
+			var e expiredApproval
+			if err := rows.Scan(&e.id, &e.tenant, &e.sandbox); err != nil {
+				rows.Close()
+				_ = tx.Rollback(ctx)
+				return rep, err
+			}
+			expired = append(expired, e)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			_ = tx.Rollback(ctx)
+			return rep, err
+		}
+		for _, e := range expired {
+			if err := store.InsertAudit(ctx, tx, e.tenant, e.sandbox, "approval_expired", "reaper", map[string]any{"approval_id": e.id}); err != nil {
+				_ = tx.Rollback(ctx)
+				return rep, err
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return rep, err
+		}
+		rep.ApprovalsExpired = int64(len(expired))
 	}
 	if n, serr := s.ReapSnapshots(ctx); serr == nil {
 		rep.SnapshotsDeleted = n

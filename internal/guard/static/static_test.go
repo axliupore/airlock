@@ -122,3 +122,86 @@ func TestCommandHashSensitivity(t *testing.T) {
 		t.Error("env digest should change with values")
 	}
 }
+
+func TestStaticWrapperAndInterpreterHardDeny(t *testing.T) {
+	hardCases := [][]string{
+		{"env", "rm", "-rf", "/"},
+		{"sudo", "rm", "-rf", "/"},
+		{"command", "rm", "-rf", "/"},
+		{"timeout", "5", "rm", "-rf", "/"},
+		{"nohup", "rm", "-rf", "/"},
+		{"nice", "-n", "5", "rm", "-rf", "/"},
+		{"stdbuf", "-o0", "rm", "-rf", "/"},
+		{"env", "FOO=1", "rm", "-rf", "/"},
+		{"sh", "-c", "env FOO=1 rm -rf /"},
+		{"sh", "-c", "sudo -n rm -rf /"},
+		{"sh", "-c", "echo / | xargs rm -rf"},
+		{"sh", "-c", "rm --recursive --force /"},
+		{"sh", "-c", "rm -fr /etc"},
+		{"python3", "-B", "-c", `import os; os.system("rm -rf /")`},
+		{"python3", "-c", `import subprocess; subprocess.run(["rm", "-rf", "/"])`},
+		{"node", "-e", `require("child_process").execSync("rm -rf /")`},
+		{"sh", "-c", "sudo bash -c 'rm -rf /'"},
+	}
+	for _, argv := range hardCases {
+		sig := Analyze(argv)
+		if len(sig.HardDeny) == 0 {
+			t.Errorf("argv=%v: expected hard deny, tags=%v hard=%v", argv, sig.RiskTags, sig.HardDeny)
+		}
+		if !sig.HasTag(TagDestructive) {
+			t.Errorf("argv=%v: expected destructive tag, tags=%v", argv, sig.RiskTags)
+		}
+	}
+	benignCases := [][]string{
+		{"sh", "-c", "rm -rf build dist"},
+		{"sh", "-c", "rm -rf /tmp/build"},
+		{"rm", "-rf", "/tmp/build"},
+		{"sh", "-c", "echo 'rm -rf /'"},
+		{"sh", "-c", `git commit -m "rm -rf /"`},
+		{"python3", "-c", `print('rm -rf /')`},
+		{"python3", "-c", "print(1+1)"},
+		{"find", ".", "-name", "*.tmp", "-print0"},
+	}
+	for _, argv := range benignCases {
+		sig := Analyze(argv)
+		if len(sig.HardDeny) != 0 {
+			t.Errorf("argv=%v: unexpected hard deny %v", argv, sig.HardDeny)
+		}
+	}
+	if sig := Analyze([]string{"command", "-v", "rm"}); len(sig.HardDeny) != 0 {
+		t.Errorf("command -v must not be treated as exec: %v", sig.HardDeny)
+	}
+}
+
+func TestMatchCommandPattern(t *testing.T) {
+	match := func(pattern string, argv []string) (bool, bool) {
+		sig := Analyze(argv)
+		return MatchCommandPattern(pattern, argv, sig.ParsedCommands)
+	}
+	for _, tc := range []struct {
+		argv []string
+		want bool
+	}{
+		{[]string{"sh", "-c", "rm -rf /data"}, true},
+		{[]string{"sh", "-c", "rm -fr /data"}, true},
+		{[]string{"sh", "-c", "rm --recursive --force /data"}, true},
+		{[]string{"sh", "-c", "env rm -rf /data"}, true},
+		{[]string{"sh", "-c", "rm -rf /data/sub"}, false},
+		{[]string{"sh", "-c", "rm -rf /data2"}, false},
+		{[]string{"sh", "-c", "echo 'rm -rf /data'"}, false},
+		{[]string{"sh", "-c", `git commit -m "rm -rf /data"`}, false},
+		{[]string{"ls", "-la"}, false},
+	} {
+		got, simple := match("rm -rf /data", tc.argv)
+		if !simple {
+			t.Fatalf("pattern should be simple for %v", tc.argv)
+		}
+		if got != tc.want {
+			t.Errorf("MatchCommandPattern(%v)=%v want %v", tc.argv, got, tc.want)
+		}
+	}
+	// Complex patterns are not simple: caller falls back to text matching.
+	if _, simple := match("rm -rf / | tee x", []string{"sh", "-c", "rm -rf / | tee x"}); simple {
+		t.Error("pipeline pattern should not be treated as a simple command")
+	}
+}

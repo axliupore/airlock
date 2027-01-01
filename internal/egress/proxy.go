@@ -2,12 +2,14 @@ package egress
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,9 +118,21 @@ type Proxy struct {
 	wg       sync.WaitGroup
 }
 
+// clientMeter is the per-sandbox, per-UTC-day hard byte budget shared by all
+// connections of one sandbox on this proxy instance.
 type clientMeter struct {
-	used int64
+	day      string
+	used     int64
+	limit    int64 // 0 = unlimited, < 0 = already exhausted
+	lastUsed time.Time
 }
+
+const (
+	maxMeterEntries = 4096
+	meterIdleTTL    = 48 * time.Hour
+)
+
+var errQuotaExceeded = errors.New("egress: byte quota exceeded")
 
 // NewProxy validates config and builds a Proxy.
 func NewProxy(cfg Config) (*Proxy, error) {
@@ -168,7 +182,9 @@ func (p *Proxy) Start(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	p.mu.Lock()
 	p.listener = ln
+	p.mu.Unlock()
 	go func() {
 		<-ctx.Done()
 		_ = p.Close()
@@ -198,7 +214,9 @@ func (p *Proxy) Start(ctx context.Context) (string, error) {
 
 // Serve serves on an existing listener until ctx is done or Close is called.
 func (p *Proxy) Serve(ctx context.Context, ln net.Listener) error {
+	p.mu.Lock()
 	p.listener = ln
+	p.mu.Unlock()
 	// Closing the listener unblocks Accept when ctx is cancelled; without it
 	// Serve would only notice cancellation after another connection arrives.
 	stopWatch := make(chan struct{})
@@ -229,8 +247,11 @@ func (p *Proxy) Serve(ctx context.Context, ln net.Listener) error {
 // Close stops the listener and waits for active connections.
 func (p *Proxy) Close() error {
 	p.once.Do(func() { close(p.closed) })
-	if p.listener != nil {
-		_ = p.listener.Close()
+	p.mu.Lock()
+	ln := p.listener
+	p.mu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
 	}
 	return nil
 }
@@ -262,11 +283,159 @@ func remoteIP(addr net.Addr) net.IP {
 	return net.ParseIP(host)
 }
 
+// prepareMeter creates or rolls the per-day budget meter for key. The first
+// resolved MaxBytes of a UTC day is the day's baseline; later resolves that
+// return a smaller "remaining" value must not be compared against the local
+// usage delta again (that would double-count this proxy's own reported bytes).
+func (p *Proxy) prepareMeter(key string, policy Policy) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	day := policy.QuotaDay
+	if day == "" {
+		day = time.Now().UTC().Format("2006-01-02")
+	}
+	now := time.Now()
+	m := p.meters[key]
+	if m == nil {
+		if len(p.meters) >= maxMeterEntries {
+			p.pruneMetersLocked(now)
+		}
+		m = &clientMeter{}
+		p.meters[key] = m
+	}
+	if m.day != day {
+		m.day = day
+		m.used = 0
+		m.limit = policy.MaxBytes
+	} else if policy.MaxBytes < 0 {
+		// The control plane says the tenant is exhausted: enforce immediately.
+		m.limit = -1
+	}
+	m.lastUsed = now
+}
+
+func (p *Proxy) pruneMetersLocked(now time.Time) {
+	for k, m := range p.meters {
+		if now.Sub(m.lastUsed) > meterIdleTTL {
+			delete(p.meters, k)
+		}
+	}
+	// Still full of fresh entries: drop expired-day entries first, then the
+	// least recently used entries. Evicting by lastUsed (rather than
+	// arbitrarily) keeps the accounting of active sandboxes intact; a victim
+	// only loses usage it accumulated while sitting idle.
+	if len(p.meters) >= maxMeterEntries {
+		today := now.UTC().Format("2006-01-02")
+		for k, m := range p.meters {
+			if m.day != today {
+				delete(p.meters, k)
+			}
+		}
+	}
+	if len(p.meters) >= maxMeterEntries {
+		ids := make([]string, 0, len(p.meters))
+		for k := range p.meters {
+			ids = append(ids, k)
+		}
+		sort.Slice(ids, func(i, j int) bool {
+			return p.meters[ids[i]].lastUsed.Before(p.meters[ids[j]].lastUsed)
+		})
+		for _, k := range ids {
+			if len(p.meters) < maxMeterEntries {
+				break
+			}
+			delete(p.meters, k)
+		}
+	}
+}
+
+// exhausted reports whether the sandbox's day budget is already spent.
+func (p *Proxy) exhausted(key string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m := p.meters[key]
+	if m == nil {
+		return false
+	}
+	if m.limit < 0 {
+		return true
+	}
+	return m.limit > 0 && m.used >= m.limit
+}
+
+// reserveBudget atomically reserves up to n bytes from the shared day budget
+// and returns the number actually available (0 means the budget is exhausted).
+func (p *Proxy) reserveBudget(key string, n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m := p.meters[key]
+	if m == nil {
+		return n // unmetered
+	}
+	if m.limit < 0 {
+		return 0
+	}
+	if m.limit == 0 {
+		m.used += n
+		m.lastUsed = time.Now()
+		return n
+	}
+	avail := m.limit - m.used
+	if avail <= 0 {
+		return 0
+	}
+	if n > avail {
+		n = avail
+	}
+	m.used += n
+	m.lastUsed = time.Now()
+	return n
+}
+
+// ReleaseMeter drops the meter for a sandbox id (call on sandbox destroy).
+func (p *Proxy) ReleaseMeter(sandboxID string) {
+	p.mu.Lock()
+	delete(p.meters, sandboxID)
+	p.mu.Unlock()
+}
+
+func (p *Proxy) acquireConn(key string, max int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if max > 0 && p.conns[key] >= max {
+		return false
+	}
+	p.conns[key]++
+	return true
+}
+
+func (p *Proxy) releaseConn(key string) {
+	p.mu.Lock()
+	if p.conns[key] > 0 {
+		p.conns[key]--
+	}
+	if p.conns[key] <= 0 {
+		delete(p.conns, key)
+	}
+	p.mu.Unlock()
+}
+
 func (p *Proxy) serveConn(ctx context.Context, client net.Conn) {
 	defer client.Close()
 	start := time.Now()
 	clientIP := remoteIP(client.RemoteAddr())
 	if !p.clientAllowed(clientIP) {
+		// Drain the request headers (bounded) before replying. Some HTTP
+		// clients (notably Go's transport) still have the request write in
+		// flight when a proxy replies and closes immediately, which surfaces
+		// as an "unsolicited response" error instead of the 403. Reading the
+		// bounded headers first makes the rejection deterministic without
+		// letting a disallowed client make the proxy buffer unbounded input.
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _ = http.ReadRequest(bufio.NewReader(&io.LimitedReader{R: client, N: 64 << 10}))
 		writeDeny(client, http.StatusForbidden, "client_not_allowed", nil)
 		p.reporter.Report(ctx, Event{Timestamp: start, ClientIP: ipString(clientIP), Allowed: false, Reason: "client_not_allowed", Duration: time.Since(start)})
 		return
@@ -291,6 +460,7 @@ func (p *Proxy) serveConn(ctx context.Context, client net.Conn) {
 	if meterKey == "" {
 		meterKey = ipString(clientIP)
 	}
+	p.prepareMeter(meterKey, policy)
 	ev := Event{Timestamp: start, TenantID: policy.TenantID, SandboxID: policy.SandboxID, ClientIP: ipString(clientIP), Method: req.Method}
 	fail := func(status int, reason string, host string, port int) {
 		ev.Allowed = false
@@ -311,25 +481,15 @@ func (p *Proxy) serveConn(ctx context.Context, client net.Conn) {
 			return
 		}
 		ev.Host, ev.Port = host, port
-		p.mu.Lock()
-		if policy.MaxConns > 0 && p.conns[meterKey] >= policy.MaxConns {
-			p.mu.Unlock()
+		if !p.acquireConn(meterKey, policy.MaxConns) {
 			fail(http.StatusTooManyRequests, ReasonQuotaExceeded, host, port)
 			return
 		}
-		if p.overQuota(meterKey, policy) {
-			p.mu.Unlock()
+		defer p.releaseConn(meterKey)
+		if p.exhausted(meterKey) {
 			fail(http.StatusTooManyRequests, ReasonQuotaExceeded, host, port)
 			return
 		}
-		p.conns[meterKey]++
-		p.mu.Unlock()
-		defer func() {
-			p.mu.Lock()
-			p.conns[meterKey]--
-			p.mu.Unlock()
-		}()
-
 		targetIP, reason, ok := p.evaluateTarget(ctx, policy, host, port)
 		if !ok {
 			fail(statusForReason(reason), reason, host, port)
@@ -344,11 +504,29 @@ func (p *Proxy) serveConn(ctx context.Context, client net.Conn) {
 		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		up, down := p.tunnel(client, upstream, policy, meterKey)
+		// Bind the tunnel to the allowlisted target: inspect the TLS
+		// ClientHello (without terminating TLS) and require the SNI to match.
+		// Explicitly opted-in plaintext CONNECT is not inspected: peeking for
+		// a ClientHello would deadlock server-speaks-first protocols (the
+		// client waits for the server banner while the proxy waits for bytes).
+		var clientR io.Reader = br
+		if !policy.AllowPlaintextConnect {
+			_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+			var reason string
+			clientR, reason = inspectTunnel(br, host, policy)
+			_ = client.SetReadDeadline(time.Time{})
+			if reason != "" {
+				ev.Allowed = false
+				ev.Reason = reason
+				ev.Duration = time.Since(start)
+				p.reporter.Report(ctx, ev)
+				return
+			}
+		}
+		up, down := p.tunnel(clientR, client, upstream, meterKey)
 		ev.Allowed = true
 		ev.BytesUp, ev.BytesDown = up, down
 		ev.Duration = time.Since(start)
-		p.addMeter(meterKey, up+down)
 		p.reporter.Report(ctx, ev)
 		return
 	}
@@ -366,26 +544,20 @@ func (p *Proxy) serveConn(ctx context.Context, client net.Conn) {
 		fail(http.StatusBadRequest, ReasonInvalidHost, req.URL.Host, 0)
 		return
 	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		fail(http.StatusBadRequest, ReasonInvalidHost, req.URL.Host, 0)
+		return
+	}
 	ev.Host, ev.Port = host, port
-	p.mu.Lock()
-	if policy.MaxConns > 0 && p.conns[meterKey] >= policy.MaxConns {
-		p.mu.Unlock()
+	if !p.acquireConn(meterKey, policy.MaxConns) {
 		fail(http.StatusTooManyRequests, ReasonQuotaExceeded, host, port)
 		return
 	}
-	if p.overQuota(meterKey, policy) {
-		p.mu.Unlock()
+	defer p.releaseConn(meterKey)
+	if p.exhausted(meterKey) {
 		fail(http.StatusTooManyRequests, ReasonQuotaExceeded, host, port)
 		return
 	}
-	p.conns[meterKey]++
-	p.mu.Unlock()
-	defer func() {
-		p.mu.Lock()
-		p.conns[meterKey]--
-		p.mu.Unlock()
-	}()
-
 	targetIP, reason, ok := p.evaluateTarget(ctx, policy, host, port)
 	if !ok {
 		fail(statusForReason(reason), reason, host, port)
@@ -397,7 +569,8 @@ func (p *Proxy) serveConn(ctx context.Context, client net.Conn) {
 		return
 	}
 	defer upstream.Close()
-	cc := &countingConn{Conn: upstream}
+	budget := func(n int64) int64 { return p.reserveBudget(meterKey, n) }
+	cc := &countingConn{Conn: &budgetConn{Conn: upstream, reserve: budget}}
 	req.RequestURI = ""
 	req.Header.Del("Proxy-Connection")
 	req.Header.Del("Proxy-Authorization")
@@ -420,42 +593,49 @@ func (p *Proxy) serveConn(ctx context.Context, client net.Conn) {
 		ev.Allowed = true
 		ev.BytesUp, ev.BytesDown = up, down
 		ev.Duration = time.Since(start)
-		p.addMeter(meterKey, up+down)
 		p.reporter.Report(ctx, ev)
 	}
+	// Stream the response through the budget-aware upstream connection. If
+	// the budget runs out, resp.Write stops at the limit and errQuotaExceeded
+	// is returned; the connection is closed and the truncation is audited.
 	if err := resp.Write(client); err != nil {
-		// The client may close early after reading part of a large response.
-		// The request was still allowed and bytes were transferred, so report
-		// what was metered instead of dropping the audit event entirely.
 		reportAllowed()
 		return
 	}
 	reportAllowed()
 }
 
-func (p *Proxy) overQuota(meterKey string, policy Policy) bool {
-	if policy.MaxBytes < 0 {
-		return true
-	}
-	if policy.MaxBytes == 0 {
-		return false
-	}
-	m := p.meters[meterKey]
-	return m != nil && m.used >= policy.MaxBytes
+// budgetConn enforces the shared per-sandbox byte budget on every byte read
+// from or written to the upstream connection.
+type budgetConn struct {
+	net.Conn
+	reserve func(int64) int64
 }
 
-func (p *Proxy) addMeter(meterKey string, n int64) {
-	if n <= 0 {
-		return
+func (c *budgetConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		allowed := c.reserve(int64(n))
+		if allowed < int64(n) {
+			if allowed > 0 {
+				return int(allowed), errQuotaExceeded
+			}
+			return 0, errQuotaExceeded
+		}
 	}
-	p.mu.Lock()
-	m := p.meters[meterKey]
-	if m == nil {
-		m = &clientMeter{}
-		p.meters[meterKey] = m
+	return n, err
+}
+
+func (c *budgetConn) Write(p []byte) (int, error) {
+	allowed := c.reserve(int64(len(p)))
+	if allowed <= 0 {
+		return 0, errQuotaExceeded
 	}
-	m.used += n
-	p.mu.Unlock()
+	n, err := c.Conn.Write(p[:allowed])
+	if err == nil && allowed < int64(len(p)) {
+		err = errQuotaExceeded
+	}
+	return n, err
 }
 
 func ipString(ip net.IP) string {
@@ -492,10 +672,12 @@ func targetHostPort(hostport string, defaultPort int) (string, int, error) {
 			host = strings.Trim(host, "[]")
 		}
 	}
-	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
-	if host == "" || strings.Contains(host, "%") || strings.ContainsAny(host, "\r\n\x00") {
+	host = strings.Trim(host, "[]")
+	h, ok := normalizeHost(host)
+	if !ok || h == "" || strings.Contains(h, "%") || strings.ContainsAny(h, "\r\n\x00") {
 		return "", 0, errors.New("invalid host")
 	}
+	host = h
 	port := defaultPort
 	if portStr != "" {
 		v, err := strconv.Atoi(portStr)
@@ -513,7 +695,7 @@ func (p *Proxy) evaluateTarget(ctx context.Context, policy Policy, host string, 
 	if !validTargetHost(host) {
 		return nil, ReasonInvalidHost, false
 	}
-	if host == "metadata.google.internal" {
+	if host == "metadata.google.internal" && !policy.AllowMetadataIPs {
 		return nil, ReasonMetadataIP, false
 	}
 	ports := p.defaultPorts
@@ -527,15 +709,15 @@ func (p *Proxy) evaluateTarget(ctx context.Context, policy Policy, host string, 
 		return nil, ReasonPortNotAllowed, false
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if reason, ok := ValidateIP(ip); !ok {
+		if reason, ok := ValidateIPWithPolicy(ip, policy.AllowPrivateIPs, policy.AllowMetadataIPs); !ok {
 			return nil, reason, false
 		}
-		if !HostAllowed(host, policy.AllowHosts) {
+		if !policy.AllowAllHosts && !HostAllowed(host, policy.AllowHosts) {
 			return nil, ReasonNotAllowlisted, false
 		}
 		return NormalizeIP(ip), "", true
 	}
-	if !HostAllowed(host, policy.AllowHosts) {
+	if !policy.AllowAllHosts && !HostAllowed(host, policy.AllowHosts) {
 		return nil, ReasonNotAllowlisted, false
 	}
 	var ips []net.IP
@@ -556,7 +738,7 @@ func (p *Proxy) evaluateTarget(ctx context.Context, policy Policy, host string, 
 	}
 	var pinned net.IP
 	for _, raw := range ips {
-		reason, ok := ValidateIP(raw)
+		reason, ok := ValidateIPWithPolicy(raw, policy.AllowPrivateIPs, policy.AllowMetadataIPs)
 		if !ok {
 			// Any disallowed resolved address rejects the entire request
 			// (DNS rebinding / mixed-record protection).
@@ -591,35 +773,39 @@ func (p *Proxy) dialPinned(ctx context.Context, ip net.IP, port int, _ bool) (ne
 	return conn, nil
 }
 
-func (p *Proxy) tunnel(client, upstream net.Conn, policy Policy, meterKey string) (up, down int64) {
+// tunnel copies bytes in both directions through the shared day budget. Every
+// read resets the idle deadline on both connections, so an active tunnel is
+// not killed at a fixed lifetime.
+func (p *Proxy) tunnel(clientR io.Reader, client, upstream net.Conn, meterKey string) (up, down int64) {
 	var upN, downN atomic.Int64
 	done := make(chan struct{}, 2)
-	if p.cfg.IdleTimeout > 0 {
-		_ = client.SetDeadline(time.Now().Add(p.cfg.IdleTimeout))
-		_ = upstream.SetDeadline(time.Now().Add(p.cfg.IdleTimeout))
+	idle := p.cfg.IdleTimeout
+	refresh := func() {
+		if idle <= 0 {
+			return
+		}
+		d := time.Now().Add(idle)
+		_ = client.SetDeadline(d)
+		_ = upstream.SetDeadline(d)
 	}
-	copyDir := func(dst, src net.Conn, counter *atomic.Int64) {
+	refresh()
+	copyDir := func(dst net.Conn, src io.Reader, counter *atomic.Int64) {
 		buf := make([]byte, 32*1024)
 		for {
+			refresh()
 			n, rerr := src.Read(buf)
 			if n > 0 {
-				if _, werr := dst.Write(buf[:n]); werr != nil {
-					break
-				}
-				counter.Add(int64(n))
-				if policy.MaxBytes > 0 {
-					p.mu.Lock()
-					m := p.meters[meterKey]
-					var cur int64
-					if m != nil {
-						cur = m.used
-					}
-					total := cur + upN.Load() + downN.Load()
-					p.mu.Unlock()
-					if total > policy.MaxBytes {
+				allowed := p.reserveBudget(meterKey, int64(n))
+				if allowed > 0 {
+					if _, werr := dst.Write(buf[:allowed]); werr != nil {
 						break
 					}
+					counter.Add(allowed)
 				}
+				if allowed < int64(n) {
+					break
+				}
+				refresh()
 			}
 			if rerr != nil {
 				break
@@ -629,11 +815,211 @@ func (p *Proxy) tunnel(client, upstream net.Conn, policy Policy, meterKey string
 		_ = upstream.Close()
 		done <- struct{}{}
 	}
-	go copyDir(upstream, client, &upN)
+	go copyDir(upstream, clientR, &upN)
 	go copyDir(client, upstream, &downN)
 	<-done
 	<-done
 	return upN.Load(), downN.Load()
+}
+
+// --- CONNECT TLS SNI binding ---
+
+const (
+	clientHelloTLS       = "tls"
+	clientHelloPlaintext = "plaintext"
+	clientHelloInvalid   = "invalid"
+	maxClientHelloBytes  = 64 << 10
+)
+
+// inspectTunnel reads the first bytes the client sends after CONNECT and
+// decides whether the tunnel may proceed. For TLS it requires a ClientHello
+// whose SNI equals the allowlisted CONNECT target host (IP-literal targets
+// may omit SNI). Non-TLS traffic is rejected unless the policy explicitly
+// enables plaintext CONNECT. The returned reader replays every consumed byte.
+func inspectTunnel(rd io.Reader, host string, policy Policy) (io.Reader, string) {
+	raw, sni, kind := peekClientHello(rd)
+	replay := io.MultiReader(bytes.NewReader(raw), rd)
+	targetIP := net.ParseIP(host) != nil
+	switch kind {
+	case clientHelloPlaintext:
+		if policy.AllowPlaintextConnect {
+			return replay, ""
+		}
+		return replay, ReasonSNIRequired
+	case clientHelloTLS:
+		if targetIP {
+			if sni == "" || policy.AllowPlaintextConnect {
+				return replay, ""
+			}
+			sn, ok := normalizeHost(sni)
+			if ok && sn == host {
+				return replay, ""
+			}
+			return replay, ReasonSNIMismatch
+		}
+		if sni == "" {
+			if policy.AllowPlaintextConnect {
+				return replay, ""
+			}
+			return replay, ReasonSNIRequired
+		}
+		sn, ok := normalizeHost(sni)
+		h, ok2 := normalizeHost(host)
+		if !ok || !ok2 || sn != h {
+			return replay, ReasonSNIMismatch
+		}
+		return replay, ""
+	default:
+		return replay, ReasonSNIRequired
+	}
+}
+
+// peekClientHello consumes one TLS ClientHello (possibly split over several
+// handshake records) from rd and returns the raw bytes read, the SNI hostname
+// and the traffic classification.
+func peekClientHello(rd io.Reader) (raw []byte, sni string, kind string) {
+	need := func(n int) bool {
+		for len(raw) < n {
+			if len(raw) >= maxClientHelloBytes {
+				return false
+			}
+			want := n - len(raw)
+			if want > 4096 {
+				want = 4096
+			}
+			if want > maxClientHelloBytes-len(raw) {
+				want = maxClientHelloBytes - len(raw)
+			}
+			tmp := make([]byte, want)
+			nn, err := rd.Read(tmp)
+			raw = append(raw, tmp[:nn]...)
+			if err != nil {
+				return len(raw) >= n
+			}
+			if nn == 0 {
+				return len(raw) >= n
+			}
+		}
+		return true
+	}
+	if !need(1) {
+		return raw, "", clientHelloInvalid
+	}
+	if raw[0] != 0x16 {
+		return raw, "", clientHelloPlaintext
+	}
+	var hs []byte
+	pos := 0
+	for {
+		if !need(pos + 5) {
+			return raw, "", clientHelloInvalid
+		}
+		if raw[pos] != 0x16 {
+			return raw, "", clientHelloInvalid
+		}
+		recLen := int(raw[pos+3])<<8 | int(raw[pos+4])
+		if recLen <= 0 || recLen > 1<<14 || pos+5+recLen > maxClientHelloBytes {
+			return raw, "", clientHelloInvalid
+		}
+		if !need(pos + 5 + recLen) {
+			return raw, "", clientHelloInvalid
+		}
+		hs = append(hs, raw[pos+5:pos+5+recLen]...)
+		pos += 5 + recLen
+		if len(hs) < 4 {
+			continue
+		}
+		if hs[0] != 0x01 {
+			return raw, "", clientHelloInvalid
+		}
+		hLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+		if hLen <= 0 || 4+hLen > maxClientHelloBytes {
+			return raw, "", clientHelloInvalid
+		}
+		if len(hs) >= 4+hLen {
+			return raw, parseSNI(hs[4 : 4+hLen]), clientHelloTLS
+		}
+	}
+}
+
+// parseSNI extracts the server_name extension (host_name) from a ClientHello
+// body (everything after the 4-byte handshake header).
+func parseSNI(body []byte) string {
+	if len(body) < 34 {
+		return ""
+	}
+	pos := 34 // legacy_version(2) + random(32)
+	if pos >= len(body) {
+		return ""
+	}
+	sidLen := int(body[pos])
+	pos++
+	if pos+sidLen > len(body) {
+		return ""
+	}
+	pos += sidLen
+	if pos+2 > len(body) {
+		return ""
+	}
+	csLen := int(body[pos])<<8 | int(body[pos+1])
+	pos += 2
+	if pos+csLen > len(body) {
+		return ""
+	}
+	pos += csLen
+	if pos >= len(body) {
+		return ""
+	}
+	cmLen := int(body[pos])
+	pos++
+	if pos+cmLen > len(body) {
+		return ""
+	}
+	pos += cmLen
+	if pos+2 > len(body) {
+		return ""
+	}
+	extLen := int(body[pos])<<8 | int(body[pos+1])
+	pos += 2
+	end := pos + extLen
+	if end > len(body) {
+		end = len(body)
+	}
+	for pos+4 <= end {
+		typ := int(body[pos])<<8 | int(body[pos+1])
+		l := int(body[pos+2])<<8 | int(body[pos+3])
+		pos += 4
+		if pos+l > end {
+			return ""
+		}
+		if typ == 0 {
+			ext := body[pos : pos+l]
+			if len(ext) < 2 {
+				return ""
+			}
+			listLen := int(ext[0])<<8 | int(ext[1])
+			p := 2
+			lim := 2 + listLen
+			if lim > len(ext) {
+				lim = len(ext)
+			}
+			for p+3 <= lim {
+				nt := ext[p]
+				nl := int(ext[p+1])<<8 | int(ext[p+2])
+				p += 3
+				if p+nl > lim {
+					break
+				}
+				if nt == 0 {
+					return string(ext[p : p+nl])
+				}
+				p += nl
+			}
+			return ""
+		}
+		pos += l
+	}
+	return ""
 }
 
 type countingConn struct {

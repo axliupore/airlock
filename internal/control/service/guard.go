@@ -140,6 +140,21 @@ func (s *Service) ReviewExec(ctx context.Context, workerID string, req execsvc.R
 	if req.TenantID == "" || req.SandboxID == "" || req.ExecID == "" || len(req.Cmd) == 0 {
 		return execsvc.ReviewResponse{}, errBadRequest("invalid_request", "tenant_id, sandbox_id, exec_id and cmd are required")
 	}
+	// A worker may only review execs for sandboxes it currently owns in the
+	// tenant it claims to act for. Without this a worker token could open
+	// approvals, consume approved ones, or write decisions/audit for another
+	// tenant's sandbox.
+	var sbTenant, sbWorker string
+	err := s.Store.Pool.QueryRow(ctx, `SELECT tenant_id, COALESCE(worker_id,'') FROM sandboxes WHERE id=$1`, req.SandboxID).Scan(&sbTenant, &sbWorker)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return execsvc.ReviewResponse{}, errForbidden("sandbox_forbidden", "sandbox does not belong to this worker")
+	}
+	if err != nil {
+		return execsvc.ReviewResponse{}, err
+	}
+	if sbTenant != req.TenantID || sbWorker != workerID {
+		return execsvc.ReviewResponse{}, errForbidden("sandbox_forbidden", "sandbox does not belong to this worker or tenant")
+	}
 	doc, digest, err := s.LoadPolicy(ctx, req.TenantID)
 	if err != nil {
 		return execsvc.ReviewResponse{}, err
@@ -163,6 +178,21 @@ func (s *Service) ReviewExec(ctx context.Context, workerID string, req execsvc.R
 			return execsvc.ReviewResponse{}, err
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
+		if dec.Action == policy.ActionAllow {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "execquota:"+req.TenantID); err != nil {
+				return execsvc.ReviewResponse{}, err
+			}
+			limited, qerr := s.checkExecQuotaTx(ctx, tx, req.TenantID, workerID, req, dec.CommandHash)
+			if qerr != nil {
+				return execsvc.ReviewResponse{}, qerr
+			}
+			if limited != nil {
+				if cerr := tx.Commit(ctx); cerr != nil {
+					return execsvc.ReviewResponse{}, cerr
+				}
+				return *limited, nil
+			}
+		}
 		decID, err := insertDecisionTx(ctx, tx, req.TenantID, req.SandboxID, req.ExecID, dec.Source, dec.Action, dec.Reason, dec.Tags)
 		if err != nil {
 			return execsvc.ReviewResponse{}, err
@@ -196,19 +226,39 @@ func (s *Service) ReviewExec(ctx context.Context, workerID string, req execsvc.R
 		return execsvc.ReviewResponse{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "execquota:"+req.TenantID); err != nil {
+		return execsvc.ReviewResponse{}, err
+	}
 	var approvalID string
-	err = tx.QueryRow(ctx, `WITH cand AS (
-			SELECT id FROM approvals
-			WHERE tenant_id=$1 AND sandbox_id=$2 AND cmd_hash=$3
-			  AND status='approved' AND consumed_at IS NULL
-			  AND (expires_at IS NULL OR expires_at > now())
-			ORDER BY decided_at ASC NULLS LAST, id ASC
-			LIMIT 1 FOR UPDATE SKIP LOCKED
-		)
-		UPDATE approvals a SET status='consumed', consumed_at=now()
-		FROM cand WHERE a.id = cand.id AND a.status='approved' AND a.consumed_at IS NULL
-		RETURNING a.id`, req.TenantID, req.SandboxID, dec.CommandHash).Scan(&approvalID)
+	var candidateID string
+	err = tx.QueryRow(ctx, `SELECT id FROM approvals
+		WHERE tenant_id=$1 AND sandbox_id=$2 AND cmd_hash=$3
+		  AND status='approved' AND consumed_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > now())
+		ORDER BY decided_at ASC NULLS LAST, id ASC
+		LIMIT 1 FOR UPDATE SKIP LOCKED`, req.TenantID, req.SandboxID, dec.CommandHash).Scan(&candidateID)
 	if err == nil {
+		// Consuming an approved command counts as an exec start, so enforce
+		// the rate limit before consuming the single-use approval.
+		limited, qerr := s.checkExecQuotaTx(ctx, tx, req.TenantID, workerID, req, dec.CommandHash)
+		if qerr != nil {
+			return execsvc.ReviewResponse{}, qerr
+		}
+		if limited != nil {
+			if cerr := tx.Commit(ctx); cerr != nil {
+				return execsvc.ReviewResponse{}, cerr
+			}
+			return *limited, nil
+		}
+		tag, uerr := tx.Exec(ctx, `UPDATE approvals SET status='consumed', consumed_at=now()
+			WHERE id=$1 AND status='approved' AND consumed_at IS NULL`, candidateID)
+		if uerr != nil {
+			return execsvc.ReviewResponse{}, uerr
+		}
+		if tag.RowsAffected() != 1 {
+			return execsvc.ReviewResponse{}, errConflict("approval_not_pending", "approval was modified concurrently")
+		}
+		approvalID = candidateID
 		// Consumed exactly once: allow this exec.
 		reason := "approval_consumed:" + approvalID
 		decID, derr := insertDecisionTx(ctx, tx, req.TenantID, req.SandboxID, req.ExecID, "approval", "allow", reason, dec.Tags)
@@ -274,6 +324,53 @@ func (s *Service) ReviewExec(ctx context.Context, workerID string, req execsvc.R
 		Decision: "require_approval", DecisionID: decID, Reason: dec.Reason, Tags: dec.Tags,
 		Code: "approval_required", ApprovalRequired: true, ApprovalID: approvalID,
 	}, nil
+}
+
+// loadExecPerMinTx returns the tenant's exec_per_min quota, falling back to
+// defaults when the tenant has no explicit quota row.
+func loadExecPerMinTx(ctx context.Context, tx pgx.Tx, tenantID string) (int64, error) {
+	quotas := store.DefaultQuotas()
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT quotas FROM tenant_quotas WHERE tenant_id=$1`, tenantID).Scan(&raw)
+	if err == nil && len(raw) > 0 {
+		if jerr := json.Unmarshal(raw, &quotas); jerr != nil {
+			return 0, fmt.Errorf("invalid tenant quotas: %w", jerr)
+		}
+	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return 0, err
+	}
+	return quotas.ExecPerMin, nil
+}
+
+// checkExecQuotaTx enforces exec_per_min inside tx. Callers must hold the
+// per-tenant exec quota advisory lock so concurrent reviews cannot oversell
+// the budget. Allowed exec starts are counted from the guardrail_decision
+// audit events written atomically with each allow decision.
+func (s *Service) checkExecQuotaTx(ctx context.Context, tx pgx.Tx, tenantID, workerID string, req execsvc.ReviewRequest, cmdHash string) (*execsvc.ReviewResponse, error) {
+	limit, err := loadExecPerMinTx(ctx, tx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+	var used int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM audit_events
+		WHERE tenant_id=$1 AND kind='guardrail_decision'
+		  AND payload->>'decision'='allow'
+		  AND created_at > now() - interval '1 minute'`, tenantID).Scan(&used); err != nil {
+		return nil, err
+	}
+	if used < limit {
+		return nil, nil
+	}
+	reason := fmt.Sprintf("exec_per_min quota exceeded: limit %d per minute", limit)
+	if err := store.InsertAudit(ctx, tx, tenantID, req.SandboxID, "exec_quota_exceeded", "worker:"+workerID, map[string]any{
+		"limit": limit, "used": used, "exec_id": req.ExecID, "cmd_hash": cmdHash,
+	}); err != nil {
+		return nil, err
+	}
+	return &execsvc.ReviewResponse{Decision: "deny", Code: "quota_exceeded", Reason: reason}, nil
 }
 
 // Approval is the API view of the approvals table.
@@ -355,16 +452,26 @@ func (s *Service) DecideApproval(ctx context.Context, p store.Principal, id stri
 	if err != nil {
 		return Approval{}, err
 	}
+	// Expired approvals are reported consistently whether the reconcile reaper
+	// already flipped the row to "expired" or we are the first to observe the
+	// deadline. Expiry is audited exactly once (here or by the reaper).
+	expired := a.Status == "expired" || (a.Status == "pending" && a.ExpiresAt != nil && !a.ExpiresAt.After(s.now()))
+	if expired {
+		if a.Status == "pending" {
+			if _, err := tx.Exec(ctx, `UPDATE approvals SET status='expired' WHERE id=$1 AND status='pending'`, id); err != nil {
+				return Approval{}, err
+			}
+			if err := store.InsertAudit(ctx, tx, p.TenantID, a.SandboxID, "approval_expired", actor, map[string]any{"approval_id": id}); err != nil {
+				return Approval{}, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return Approval{}, err
+			}
+		}
+		return Approval{}, errConflict("approval_expired", "approval has expired")
+	}
 	if a.Status != "pending" {
 		return Approval{}, errConflict("approval_not_pending", fmt.Sprintf("approval status is %q", a.Status))
-	}
-	if a.ExpiresAt != nil && !a.ExpiresAt.After(s.now()) {
-		if _, err := tx.Exec(ctx, `UPDATE approvals SET status='expired' WHERE id=$1 AND status='pending'`, id); err != nil {
-			return Approval{}, err
-		}
-		_ = store.InsertAudit(ctx, tx, p.TenantID, a.SandboxID, "approval_expired", actor, map[string]any{"approval_id": id})
-		_ = tx.Commit(ctx)
-		return Approval{}, errConflict("approval_expired", "approval has expired")
 	}
 	if doc.Defaults.RequireDistinctApprover && actor == a.RequestedBy {
 		_ = store.InsertAudit(ctx, tx, p.TenantID, a.SandboxID, "approval_self_denied", actor, map[string]any{"approval_id": id, "requested_by": a.RequestedBy})

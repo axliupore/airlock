@@ -24,7 +24,11 @@ type HTTPWorkerClient struct {
 
 // NewHTTPWorkerClient returns a client with sane timeouts.
 func NewHTTPWorkerClient() *HTTPWorkerClient {
-	return &HTTPWorkerClient{Client: &http.Client{Timeout: 20 * time.Second}}
+	return &HTTPWorkerClient{Client: &http.Client{
+		Timeout: 20 * time.Second,
+		// CP->worker RPCs must never follow redirects (SSRF / token leak).
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
 }
 
 type httpErrorBody struct {
@@ -88,8 +92,66 @@ func (c *HTTPWorkerClient) DeleteSandbox(ctx context.Context, endpoint, internal
 	return c.do(ctx, http.MethodDelete, endpoint, internalToken, path, nil)
 }
 
+// doWithResponse performs a JSON request and decodes a 2xx body into out.
+func (c *HTTPWorkerClient) doWithResponse(ctx context.Context, method, endpoint, token, path string, body, out any) error {
+	var rdr io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(endpoint, "/")+path, rdr)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	obs.InjectTraceparent(ctx, req.Header)
+	client := c.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return workerHTTPError(resp.StatusCode, raw)
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("worker %s %s: decode response: %w", method, path, err)
+		}
+	}
+	return nil
+}
+
+// OpenPort asks the worker to bind 127.0.0.1:<ephemeral> forwarding into the
+// sandbox (POST /internal/sandboxes/{id}/ports).
+func (c *HTTPWorkerClient) OpenPort(ctx context.Context, endpoint, internalToken, sandboxID string, req execsvc.PortOpenRequest) (execsvc.PortOpenResponse, error) {
+	var out execsvc.PortOpenResponse
+	err := c.doWithResponse(ctx, http.MethodPost, endpoint, internalToken,
+		"/internal/sandboxes/"+url.PathEscape(sandboxID)+"/ports", req, &out)
+	return out, err
+}
+
+// ClosePort stops one host-side forwarding (DELETE /internal/sandboxes/{id}/ports/{hostPort}).
+func (c *HTTPWorkerClient) ClosePort(ctx context.Context, endpoint, internalToken, sandboxID string, hostPort int) error {
+	path := "/internal/sandboxes/" + url.PathEscape(sandboxID) + "/ports/" + strconv.Itoa(hostPort)
+	return c.do(ctx, http.MethodDelete, endpoint, internalToken, path, nil)
+}
+
 func (c *HTTPWorkerClient) streamClient() *http.Client {
-	hc := &http.Client{Timeout: 5 * time.Minute}
+	hc := &http.Client{
+		Timeout:       5 * time.Minute,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	if c.Client != nil && c.Client.Transport != nil {
 		hc.Transport = c.Client.Transport
 	}

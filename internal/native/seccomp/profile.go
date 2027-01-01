@@ -47,9 +47,7 @@ func ParseAction(s string) (uint32, error) {
 	case "trap":
 		return RetTrap, nil
 	}
-	if strings.HasPrefix(a, "errno:") {
-		a = strings.TrimPrefix(a, "errno:")
-	}
+	a = strings.TrimPrefix(a, "errno:")
 	if n, err := strconv.ParseUint(a, 10, 16); err == nil {
 		return Errno(uint32(n)), nil
 	}
@@ -198,6 +196,9 @@ func (p *Profile) Validate() error {
 		if name == "" {
 			return errors.New("seccomp profile: empty syscall name")
 		}
+		if !knownSyscall(normalizeSyscallName(name)) {
+			return fmt.Errorf("seccomp profile: unknown syscall %q (typos must not fail open)", name)
+		}
 		if _, err := ParseAction(act); err != nil {
 			return fmt.Errorf("syscall %s: %w", name, err)
 		}
@@ -206,6 +207,17 @@ func (p *Profile) Validate() error {
 		p.ArgFilters = defaultArgFilters()
 	}
 	return nil
+}
+
+// knownSyscall reports whether name exists in at least one supported arch
+// table. Arch-specific syscalls are allowed; misspelled names are rejected so
+// a deny rule cannot silently disappear.
+func knownSyscall(name string) bool {
+	if _, ok := ArchAMD64.Syscalls[name]; ok {
+		return true
+	}
+	_, ok := ArchARM64.Syscalls[name]
+	return ok
 }
 
 // Normalized returns a copy with defaults filled and deterministic rule order.

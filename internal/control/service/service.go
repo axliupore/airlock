@@ -63,6 +63,7 @@ type Config struct {
 	LeaseTTL                  time.Duration
 	OfflineAfter              time.Duration
 	CreatingTimeout           time.Duration
+	StoppingTimeout           time.Duration
 	ReservationTTL            time.Duration
 	IdempotencyPendingTimeout time.Duration
 	IdempotencyTTL            time.Duration
@@ -71,6 +72,7 @@ type Config struct {
 	WorkerSnapshotTimeout     time.Duration
 	MaxForkCount              int
 	SnapshotGCGrace           time.Duration
+	MaxPortsPerSandbox        int
 }
 
 func (c Config) WithDefaults() Config {
@@ -88,6 +90,9 @@ func (c Config) WithDefaults() Config {
 	}
 	if c.CreatingTimeout == 0 {
 		c.CreatingTimeout = 10 * time.Second
+	}
+	if c.StoppingTimeout == 0 {
+		c.StoppingTimeout = 30 * time.Second
 	}
 	if c.ReservationTTL == 0 {
 		c.ReservationTTL = 30 * time.Second
@@ -110,6 +115,9 @@ func (c Config) WithDefaults() Config {
 	if c.MaxForkCount == 0 {
 		c.MaxForkCount = 10
 	}
+	if c.MaxPortsPerSandbox == 0 {
+		c.MaxPortsPerSandbox = 8
+	}
 	if c.SnapshotGCGrace == 0 {
 		c.SnapshotGCGrace = 2 * time.Second
 	}
@@ -124,6 +132,8 @@ type WorkerClient interface {
 	HasSnapshotLayer(ctx context.Context, endpoint, internalToken, digest string) (bool, error)
 	PutSnapshotLayer(ctx context.Context, endpoint, internalToken, digest string, r io.Reader) error
 	DeleteSnapshotLayer(ctx context.Context, endpoint, internalToken, digest string) error
+	OpenPort(ctx context.Context, endpoint, internalToken, sandboxID string, req execsvc.PortOpenRequest) (execsvc.PortOpenResponse, error)
+	ClosePort(ctx context.Context, endpoint, internalToken, sandboxID string, hostPort int) error
 }
 
 // Service is the control-plane core.
@@ -166,7 +176,7 @@ func (s *Service) now() time.Time {
 
 // IssueSandboxToken signs a short-lived sandbox token.
 func (s *Service) IssueSandboxToken(tenant, sandboxID string) (string, time.Time, error) {
-	return s.IssueSandboxTokenFor(tenant, sandboxID, "")
+	return s.IssueSandboxTokenFor(tenant, sandboxID, defaultSandboxSubject)
 }
 
 // IssueSandboxTokenFor signs a short-lived sandbox token carrying the
@@ -205,6 +215,19 @@ func (s *Service) IssueWorkerToken(workerID string) (string, time.Time, error) {
 
 // PublicKeyBase64 returns the CP verifying key for worker registration.
 func (s *Service) PublicKeyBase64() string { return token.PublicKeyBase64(s.Signer.PublicKey()) }
+
+// defaultSandboxSubject is used for sandbox tokens issued without an explicit
+// requester principal (e.g. service-internal helpers). The worker requires a
+// non-empty Subject so four-eyes approval checks are meaningful.
+const defaultSandboxSubject = "system:service"
+
+// cleanupCtx returns a context for compensation/rollback work that must still
+// run after the client's request context is cancelled (e.g. the connection
+// dropped after the worker RPC started). It cancels independently but keeps
+// trace values from the parent.
+func cleanupCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 15*time.Second)
+}
 
 func (s *Service) execURL(endpoint, sandboxID string) string {
 	return strings.TrimRight(endpoint, "/") + "/v1/sandboxes/" + sandboxID + "/exec"

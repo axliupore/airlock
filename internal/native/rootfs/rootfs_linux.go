@@ -28,6 +28,9 @@ type Config struct {
 	DefaultUID        uint32
 	DefaultGID        uint32
 	MaskPaths         []string
+	// AllowDegradedMounts explicitly accepts failed hardening remounts
+	// (device/shim read-only, /proc masking). Default false = fail closed.
+	AllowDegradedMounts bool
 }
 
 var deviceNames = []string{"null", "zero", "full", "random", "urandom", "tty"}
@@ -91,7 +94,7 @@ func MountHostOverlay(lower []string, upper, work, merged string) error {
 	if err != nil {
 		return err
 	}
-	return unix.Mount("overlay", merged, "overlay", 0, opts)
+	return unix.Mount("overlay", merged, "overlay", unix.MS_NOSUID|unix.MS_NODEV, opts)
 }
 
 // UnmountHostOverlay detaches a pre-mounted overlay in the host namespace.
@@ -134,7 +137,7 @@ func Setup(cfg Config) (warnings []string, err error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := unix.Mount("overlay", cfg.Merged, "overlay", 0, opts); err != nil {
+		if err := unix.Mount("overlay", cfg.Merged, "overlay", unix.MS_NOSUID|unix.MS_NODEV, opts); err != nil {
 			return nil, fmt.Errorf("rootfs: mount overlay (userxattr) at %s: %w; fallback: use worker pre-mount mode", cfg.Merged, err)
 		}
 	}
@@ -156,7 +159,7 @@ func Setup(cfg Config) (warnings []string, err error) {
 		if err := ensureRegularFile(dst); err != nil {
 			return warnings, err
 		}
-		if err := bindMount(src, dst, true); err != nil {
+		if err := bindMount(src, dst, true, cfg.AllowDegradedMounts); err != nil {
 			return warnings, fmt.Errorf("rootfs: bind %s -> %s: %w", src, dst, err)
 		}
 	}
@@ -166,7 +169,7 @@ func Setup(cfg Config) (warnings []string, err error) {
 	if err := ensureRegularFile(shimDst); err != nil {
 		return warnings, err
 	}
-	if err := bindMount(cfg.ShimPath, shimDst, true); err != nil {
+	if err := bindMount(cfg.ShimPath, shimDst, true, cfg.AllowDegradedMounts); err != nil {
 		return warnings, fmt.Errorf("rootfs: bind shim %s: %w", cfg.ShimPath, err)
 	}
 
@@ -175,7 +178,7 @@ func Setup(cfg Config) (warnings []string, err error) {
 	if _, err := os.Stat(hostCPU); err == nil {
 		dst := filepath.Join(merged, "sys", "devices", "system", "cpu")
 		if _, err := os.Stat(dst); err == nil {
-			if err := bindMount(hostCPU, dst, true); err != nil {
+			if err := bindMount(hostCPU, dst, true, cfg.AllowDegradedMounts); err != nil {
 				warnings = append(warnings, fmt.Sprintf("bind %s: %v", hostCPU, err))
 			}
 		}
@@ -229,11 +232,19 @@ func Setup(cfg Config) (warnings []string, err error) {
 
 	// Mask sensitive /proc entries and make /proc/sys read-only.
 	for _, p := range cfg.MaskPaths {
-		if w := maskPath(p); w != "" {
+		w, merr := maskPath(p, cfg.AllowDegradedMounts)
+		if merr != nil {
+			return warnings, merr
+		}
+		if w != "" {
 			warnings = append(warnings, w)
 		}
 	}
-	if w := roBindSelf("/proc/sys"); w != "" {
+	w, sysErr := roBindSelf("/proc/sys", cfg.AllowDegradedMounts)
+	if sysErr != nil {
+		return warnings, sysErr
+	}
+	if w != "" {
 		warnings = append(warnings, w)
 	}
 
@@ -301,52 +312,95 @@ func ensureRegularFile(path string) error {
 	return f.Close()
 }
 
-func bindMount(src, dst string, readOnly bool) error {
+func bindMount(src, dst string, readOnly, allowDegraded bool) error {
 	if err := unix.Mount(src, dst, "", unix.MS_BIND, ""); err != nil {
 		return err
 	}
 	if !readOnly {
 		return nil
 	}
-	// Read-only remount of the bind mount. Some kernels/userns combinations
-	// reject it; treat that as best effort (the caller records it only where
-	// it matters, e.g. shim hardening is backed by Landlock too).
-	if err := unix.Mount("", dst, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
-		return nil
+	if err := makeMountReadOnly(dst, false); err != nil {
+		if allowDegraded {
+			return nil
+		}
+		return fmt.Errorf("read-only remount failed: %w", err)
 	}
 	return nil
 }
 
-func maskPath(path string) string {
+// makeMountReadOnly flips a bind mount read-only. In a user namespace created
+// with clone(CLONE_NEWUSER|CLONE_NEWNS), the legacy
+// MS_REMOUNT|MS_BIND|MS_RDONLY call frequently returns EPERM even though the
+// namespace owns the bind mount; mount_setattr(2) works there. Try mount_setattr
+// first and fall back to the legacy remount for older kernels.
+func makeMountReadOnly(path string, recursive bool) error {
+	flags := uint(0)
+	if recursive {
+		flags |= unix.AT_RECURSIVE
+	}
+	attr := &unix.MountAttr{Attr_set: unix.MOUNT_ATTR_RDONLY}
+	setattrErr := unix.MountSetattr(unix.AT_FDCWD, path, flags, attr)
+	if setattrErr == nil {
+		return nil
+	}
+	if err := unix.Mount("", path, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		return fmt.Errorf("mount_setattr: %v; remount: %w", setattrErr, err)
+	}
+	return nil
+}
+
+func maskPath(path string, allowDegraded bool) (string, error) {
 	fi, err := os.Lstat(path)
 	if err != nil {
-		return "" // path absent in this kernel's procfs
+		return "", nil // path absent in this kernel's procfs
 	}
 	if fi.IsDir() {
 		// Overlay with an empty read-only directory.
 		empty := "/.airlock/empty"
 		if err := unix.Mount(empty, path, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
-			return fmt.Sprintf("mask dir %s: %v", path, err)
+			if allowDegraded {
+				return fmt.Sprintf("mask dir %s: %v", path, err), nil
+			}
+			return "", fmt.Errorf("rootfs: mask dir %s: %w", path, err)
 		}
-		_ = unix.Mount("", path, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, "")
-		return ""
+		if err := makeMountReadOnly(path, false); err != nil {
+			if !allowDegraded {
+				return "", fmt.Errorf("rootfs: mask dir %s readonly: %w", path, err)
+			}
+			return fmt.Sprintf("mask dir %s readonly: %v", path, err), nil
+		}
+		return "", nil
 	}
 	if err := unix.Mount("/dev/null", path, "", unix.MS_BIND, ""); err != nil {
-		return fmt.Sprintf("mask file %s: %v", path, err)
+		if allowDegraded {
+			return fmt.Sprintf("mask file %s: %v", path, err), nil
+		}
+		return "", fmt.Errorf("rootfs: mask file %s: %w", path, err)
 	}
-	_ = unix.Mount("", path, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, "")
-	return ""
+	if err := makeMountReadOnly(path, false); err != nil {
+		if !allowDegraded {
+			return "", fmt.Errorf("rootfs: mask file %s readonly: %w", path, err)
+		}
+		return fmt.Sprintf("mask file %s readonly: %v", path, err), nil
+	}
+	return "", nil
 }
 
-func roBindSelf(path string) string {
+func roBindSelf(path string, allowDegraded bool) (string, error) {
 	if _, err := os.Stat(path); err != nil {
-		return ""
+		return "", nil
 	}
 	if err := unix.Mount(path, path, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
-		return fmt.Sprintf("ro-bind %s: %v", path, err)
+		if allowDegraded {
+			return fmt.Sprintf("ro-bind %s: %v", path, err), nil
+		}
+		return "", fmt.Errorf("rootfs: ro-bind %s: %w", path, err)
 	}
-	if err := unix.Mount("", path, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
-		return fmt.Sprintf("remount ro %s: %v", path, err)
+	if err := makeMountReadOnly(path, true); err != nil {
+		if allowDegraded {
+			return fmt.Sprintf("remount ro %s: %v", path, err), nil
+		}
+		return "", fmt.Errorf("rootfs: remount ro %s: %w", path, err)
 	}
-	return ""
+	return "", nil
 }

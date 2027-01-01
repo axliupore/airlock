@@ -24,6 +24,7 @@ import (
 	"github.com/axliupore/airlock/internal/native/cgroup"
 	"github.com/axliupore/airlock/internal/native/diskquota"
 	"github.com/axliupore/airlock/internal/native/initproto"
+	"github.com/axliupore/airlock/internal/native/landlock"
 	"github.com/axliupore/airlock/internal/native/netns"
 	"github.com/axliupore/airlock/internal/native/process"
 	"github.com/axliupore/airlock/internal/native/rootfs"
@@ -63,6 +64,9 @@ type Manager struct {
 	mu        sync.Mutex
 	sandboxes map[string]*nativeSandbox
 	creating  map[string]bool
+	// claiming protects warm containers between pool.take() and their
+	// insertion into sandboxes from Manager.GC.
+	claiming map[*nativeSandbox]bool
 
 	layerMu sync.Mutex
 
@@ -92,11 +96,19 @@ func NewManager(cfg Config) (*Manager, error) {
 	if cfg.StateDir, err = filepath.Abs(cfg.StateDir); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(cfg.StateDir, 0o755); err != nil {
+	// StateDir must be traversable by sandbox host uids (its subdirectories
+	// are chowned per sandbox) but must not be listable by local users.
+	if err := os.MkdirAll(cfg.StateDir, 0o711); err != nil {
 		return nil, fmt.Errorf("worker: state dir: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Join(cfg.StateDir, "sandboxes"), 0o755); err != nil {
+	if err := os.Chmod(cfg.StateDir, 0o711); err != nil {
+		return nil, fmt.Errorf("worker: state dir chmod: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.StateDir, "sandboxes"), 0o711); err != nil {
 		return nil, fmt.Errorf("worker: state dir: %w", err)
+	}
+	if err := os.Chmod(filepath.Join(cfg.StateDir, "sandboxes"), 0o711); err != nil {
+		return nil, fmt.Errorf("worker: state dir chmod: %w", err)
 	}
 	installBin, err := installInitBinary(cfg.StateDir, bin)
 	if err != nil {
@@ -118,7 +130,9 @@ func NewManager(cfg Config) (*Manager, error) {
 	if err := cg.EnsureWorker(); err != nil {
 		return nil, fmt.Errorf("worker: prepare cgroup hierarchy: %w", err)
 	}
-	netMgr, err := netns.NewManager(netns.Config{CIDR: cfg.NetworkCIDR, ProxyPort: cfg.ProxyPort})
+	netMgr, err := netns.NewManager(netns.Config{
+		CIDR: cfg.NetworkCIDR, ProxyPort: cfg.ProxyPort, WorkerID: cfg.WorkerName,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("worker: network config: %w", err)
 	}
@@ -131,6 +145,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		net:       netMgr,
 		sandboxes: make(map[string]*nativeSandbox),
 		creating:  make(map[string]bool),
+		claiming:  make(map[*nativeSandbox]bool),
 		pools:     make(map[string]*warmPool),
 	}
 	for name, target := range cfg.WarmPool {
@@ -217,6 +232,24 @@ func (m *Manager) resolveTemplate(name string) (*Template, error) {
 	return m.store.Load(name)
 }
 
+// layersUnderStateDir reports whether any lower layer lives in the worker's
+// snapshot-layer cache. Such layers are root-only (0700) and must be mounted
+// by the worker in the host namespace, because sandbox host uids cannot
+// traverse them inside a user namespace.
+func layersUnderStateDir(layers []string, stateDir string) bool {
+	cacheRoot := filepath.Clean(filepath.Join(stateDir, "layers")) + string(os.PathSeparator)
+	for _, l := range layers {
+		abs, err := filepath.Abs(l)
+		if err != nil {
+			continue
+		}
+		if strings.HasPrefix(abs+string(os.PathSeparator), cacheRoot) {
+			return true
+		}
+	}
+	return false
+}
+
 func mergeResources(spec, tmpl, def runtime.Resources) runtime.Resources {
 	pick := func(vals ...int64) int64 {
 		for _, v := range vals {
@@ -280,13 +313,23 @@ func (m *Manager) Create(ctx context.Context, spec runtime.Spec) (runtime.Sandbo
 	// Try warm pool first.
 	if pool := m.pools[spec.Template]; pool != nil {
 		warmRes := mergeResources(runtime.Resources{}, tmpl.Resources, m.cfg.DefaultResources)
-		if res.DiskBytes <= warmRes.DiskBytes {
+		// The warm container's disk image is fixed at warmRes.DiskBytes and
+		// cannot be resized on claim, so only an exact match is allowed.
+		// Smaller requests must cold-create to honor the requested disk quota.
+		if res.DiskBytes == warmRes.DiskBytes {
 			if warmSb := pool.take(); warmSb != nil {
+				m.mu.Lock()
+				m.claiming[warmSb] = true
+				m.mu.Unlock()
 				if err := warmSb.claim(ctx, spec, res); err == nil {
 					m.mu.Lock()
+					delete(m.claiming, warmSb)
 					if _, dup := m.sandboxes[spec.ID]; dup {
 						m.mu.Unlock()
-						_ = warmSb.Destroy(context.Background())
+						// The map entry belongs to another sandbox; only
+						// tear down this warm instance, never delete the
+						// other sandbox's entry.
+						warmSb.forceCleanup()
 						return nil, fmt.Errorf("worker: sandbox %s already exists", spec.ID)
 					}
 					m.sandboxes[spec.ID] = warmSb
@@ -294,6 +337,9 @@ func (m *Manager) Create(ctx context.Context, spec runtime.Spec) (runtime.Sandbo
 					pool.recordHit()
 					return warmSb, nil
 				} else {
+					m.mu.Lock()
+					delete(m.claiming, warmSb)
+					m.mu.Unlock()
 					log.Printf("worker: warm claim for %s failed, falling back to cold: %v", spec.ID, err)
 					warmSb.forceCleanup()
 				}
@@ -424,6 +470,23 @@ func (m *Manager) GC(ctx context.Context, alive func(id string) bool) error {
 		active[id] = true
 		protected[id] = true
 	}
+	for sb := range m.claiming {
+		sb.mu.Lock()
+		protected[sb.id] = true
+		if sb.warmID != "" {
+			protected[sb.warmID] = true
+		}
+		if sb.dir != "" {
+			protected[filepath.Base(sb.dir)] = true
+		}
+		stale := append([]*cgroup.Session(nil), sb.staleSessions...)
+		sb.mu.Unlock()
+		for _, old := range stale {
+			if old != nil {
+				protected[strings.TrimPrefix(filepath.Base(old.Path), "sb-")] = true
+			}
+		}
+	}
 	m.mu.Unlock()
 	for _, p := range m.pools {
 		p.mu.Lock()
@@ -540,7 +603,8 @@ func (sb *nativeSandbox) prepare(ctx context.Context) error {
 	sb.upper, sb.work = vol.Upper, vol.Work
 	sb.merged = filepath.Join(sb.dir, "merged")
 
-	if cfg.OverlayMode == OverlayModeWorker {
+	preMount := cfg.OverlayMode == OverlayModeWorker || layersUnderStateDir(sb.tmpl.Layers, cfg.StateDir)
+	if preMount {
 		if err := rootfs.PrepareUpper(sb.upper, int(hostUID), int(hostGID),
 			int(hostUID)+int(sb.tmpl.DefaultUID), int(hostGID)+int(sb.tmpl.DefaultGID)); err != nil {
 			return err
@@ -576,22 +640,26 @@ func (sb *nativeSandbox) prepare(ctx context.Context) error {
 
 	seccompProfile := sb.tmpl.Seccomp
 	landlockPolicy := sb.tmpl.Landlock
+	if cfg.DisableLandlock {
+		landlockPolicy.Enabled = false
+	}
 	initCfg := process.InitConfig{
-		Lower:             sb.tmpl.Layers,
-		Upper:             sb.upper,
-		Work:              sb.work,
-		Merged:            sb.merged,
-		ShimPath:          m.initBin,
-		OverlayPreMounted: sb.preMounted,
-		Hostname:          sb.prepareHostname(),
-		Workdir:           sb.tmpl.Workdir,
-		Env:               copyStringMap(sb.tmpl.Env),
-		DefaultUID:        sb.tmpl.DefaultUID,
-		DefaultGID:        sb.tmpl.DefaultGID,
-		Seccomp:           &seccompProfile,
-		Landlock:          &landlockPolicy,
-		DevShmSizeBytes:   64 << 20,
-		FileNoSymlinks:    cfg.FileNoSymlinks || sb.tmpl.NoSymlinks,
+		Lower:               sb.tmpl.Layers,
+		Upper:               sb.upper,
+		Work:                sb.work,
+		Merged:              sb.merged,
+		ShimPath:            m.initBin,
+		OverlayPreMounted:   sb.preMounted,
+		Hostname:            sb.prepareHostname(),
+		Workdir:             sb.tmpl.Workdir,
+		Env:                 copyStringMap(sb.tmpl.Env),
+		DefaultUID:          sb.tmpl.DefaultUID,
+		DefaultGID:          sb.tmpl.DefaultGID,
+		Seccomp:             &seccompProfile,
+		Landlock:            &landlockPolicy,
+		DevShmSizeBytes:     64 << 20,
+		FileNoSymlinks:      cfg.FileNoSymlinks || sb.tmpl.NoSymlinks,
+		AllowDegradedMounts: cfg.AllowDegradedMounts,
 	}
 	cfgJSON, err := json.Marshal(initCfg)
 	if err != nil {
@@ -621,13 +689,12 @@ func (sb *nativeSandbox) prepare(ctx context.Context) error {
 	cmd.ExtraFiles = []*os.File{childSock, cfgFile}
 	stderrBuf := &limitedBuffer{max: 64 << 10}
 	cmd.Stderr = stderrBuf
+	// Always create a fresh cgroup namespace. Warm containers keep the
+	// sb-warm-* cgroup namespace root pinned until they exit; the old cgroup
+	// is tracked as a stale session and removed when the claimed sandbox is
+	// destroyed.
 	cloneFlags := uintptr(unix.CLONE_NEWUSER | unix.CLONE_NEWPID | unix.CLONE_NEWNS |
-		unix.CLONE_NEWNET | unix.CLONE_NEWUTS | unix.CLONE_NEWIPC)
-	if !sb.warm {
-		// Warm containers omit CLONE_NEWCGROUP so the old sb-warm-* cgroup
-		// can be rmdir'd after init is moved to its claimed sb-<id>/init.
-		cloneFlags |= unix.CLONE_NEWCGROUP
-	}
+		unix.CLONE_NEWNET | unix.CLONE_NEWUTS | unix.CLONE_NEWIPC | unix.CLONE_NEWCGROUP)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags: cloneFlags,
 		UidMappings: []syscall.SysProcIDMap{
@@ -664,6 +731,9 @@ func (sb *nativeSandbox) prepare(ctx context.Context) error {
 	}
 	if !ready.MountOK {
 		return fmt.Errorf("worker: init reported mount failure (stderr: %s)", stderrBuf.String())
+	}
+	if landlockPolicy.Enabled && ready.LandlockABI < landlock.RequiredABI {
+		return fmt.Errorf("worker: Landlock ABI %d is below required ABI %d (Landlock is fail-closed; set DisableLandlock explicitly only for development)", ready.LandlockABI, landlock.RequiredABI)
 	}
 	if ready.ProtocolVersion != int(initproto.Version) {
 		_ = sb.conn.Send(initproto.MsgError, initproto.ErrorPayload{
@@ -798,6 +868,7 @@ func (sb *nativeSandbox) forceCleanup() {
 		cancel()
 		sb.session = nil
 	}
+	sb.cleanupStaleSessions()
 	if sb.mgr != nil && sb.mgr.net != nil && sb.id != "" {
 		nctx, ncancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if err := sb.mgr.net.Detach(nctx, sb.id); err != nil {

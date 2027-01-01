@@ -3,10 +3,14 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/axliupore/airlock/internal/control/execsvc"
@@ -15,6 +19,7 @@ import (
 	"github.com/axliupore/airlock/internal/store/blob"
 	"github.com/axliupore/airlock/pkg/runtime"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // SnapshotLayer describes one layer inside a snapshot manifest.
@@ -153,14 +158,40 @@ func (s *Service) CreateSnapshot(ctx context.Context, p store.Principal, sandbox
 		return Snapshot{}, &APIError{Status: http.StatusBadGateway, Code: "worker_snapshot_failed", Message: err.Error()}
 	}
 	defer body.Close()
-	size, sum, err := s.Blob.Put(sctx, "", body)
-	_ = body.Close()
+	// Spool the archive to a temp file so its digest is known before we take
+	// the per-digest blob GC lock (and before any content-addressed write).
+	spool, err := os.CreateTemp("", "airlock-snapshot-*")
 	if err != nil {
-		return Snapshot{}, &APIError{Status: http.StatusBadGateway, Code: "snapshot_upload_failed", Message: err.Error()}
+		return Snapshot{}, err
 	}
+	defer func() {
+		_ = spool.Close()
+		_ = os.Remove(spool.Name())
+	}()
+	h := sha256.New()
+	size, cerr := io.Copy(io.MultiWriter(spool, h), body)
+	_ = body.Close()
+	if cerr != nil {
+		return Snapshot{}, &APIError{Status: http.StatusBadGateway, Code: "snapshot_upload_failed", Message: "failed to read snapshot archive"}
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
 	if digestHdr != "" && digestHdr != sum {
-		s.deleteBlobIfUnreferenced(ctx, sum)
-		return Snapshot{}, &APIError{Status: http.StatusBadGateway, Code: "snapshot_digest_mismatch", Message: fmt.Sprintf("worker digest %s != stored digest %s", digestHdr, sum)}
+		return Snapshot{}, &APIError{Status: http.StatusBadGateway, Code: "snapshot_digest_mismatch", Message: "worker digest does not match received archive"}
+	}
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		return Snapshot{}, err
+	}
+	// Serialize blob publication + row registration against concurrent GC of
+	// the same content digest. The lock is held until the snapshot row commits.
+	lockConn, releaseBlob, err := s.lockBlobDigest(ctx, sum)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer releaseBlob()
+	if _, putSum, perr := s.Blob.Put(ctx, "", spool); perr != nil {
+		return Snapshot{}, &APIError{Status: http.StatusBadGateway, Code: "snapshot_upload_failed", Message: "failed to store snapshot archive"}
+	} else if putSum != sum {
+		return Snapshot{}, &APIError{Status: http.StatusBadGateway, Code: "snapshot_digest_mismatch", Message: "stored digest does not match received archive"}
 	}
 	snapID := randomID("snap_", 8)
 	now := s.now()
@@ -168,7 +199,10 @@ func (s *Service) CreateSnapshot(ctx context.Context, p store.Principal, sandbox
 	layersJSON, _ := json.Marshal(layers)
 	manifestKey := "snapshots/" + p.TenantID + "/" + snapID + "/manifest.json"
 	var templateManifest json.RawMessage
-	_ = s.Store.Pool.QueryRow(ctx, `SELECT manifest FROM templates WHERE name=$1 ORDER BY created_at DESC LIMIT 1`, template).Scan(&templateManifest)
+	// All DB work while the digest lock is held runs on the same connection
+	// (never borrow a second pooled connection) to avoid a pool-exhaustion
+	// deadlock when many creates contend on the same digest.
+	_ = lockConn.QueryRow(ctx, `SELECT manifest FROM templates WHERE name=$1 ORDER BY created_at DESC LIMIT 1`, template).Scan(&templateManifest)
 	manifest := map[string]any{
 		"snapshot_id": snapID, "tenant_id": p.TenantID, "template": template,
 		"name": name, "upper_digest": sum, "size_bytes": size, "layers": layers,
@@ -177,14 +211,16 @@ func (s *Service) CreateSnapshot(ctx context.Context, p store.Principal, sandbox
 	}
 	manifestBytes, _ := json.Marshal(manifest)
 	if _, _, err := s.Blob.Put(ctx, manifestKey, bytes.NewReader(manifestBytes)); err != nil {
-		s.deleteBlobIfUnreferenced(ctx, sum)
+		s.deleteBlobIfUnreferencedOn(ctx, lockConn, sum)
 		return Snapshot{}, &APIError{Status: http.StatusBadGateway, Code: "snapshot_manifest_failed", Message: err.Error()}
 	}
 	cleanupBlobs := func() {
+		// cleanupCtx detaches from request cancellation but the query must run
+		// on the locked connection; bound it with a short timeout on that conn.
 		_ = s.Blob.Delete(ctx, manifestKey)
-		s.deleteBlobIfUnreferenced(ctx, sum)
+		s.deleteBlobIfUnreferencedOn(ctx, lockConn, sum)
 	}
-	tx, err := s.Store.Pool.Begin(ctx)
+	tx, err := lockConn.Begin(ctx)
 	if err != nil {
 		cleanupBlobs()
 		return Snapshot{}, err
@@ -233,12 +269,43 @@ func (s *Service) CreateSnapshot(ctx context.Context, p store.Principal, sandbox
 	}, nil
 }
 
-func (s *Service) deleteBlobIfUnreferenced(ctx context.Context, digest string) {
+// lockBlobDigest takes a session-level advisory lock keyed by content digest
+// and returns a release function. Snapshot creation holds it from before the
+// blob is published until the referencing SQL row commits; GC holds it while
+// re-counting references and deleting the blob. This closes the race where GC
+// counts zero refs and deletes a blob that a concurrent create just stored but
+// has not yet registered in its row.
+func (s *Service) lockBlobDigest(ctx context.Context, digest string) (*pgxpool.Conn, func(), error) {
+	conn, err := s.Store.Pool.Acquire(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	key := "blobgc:" + digest
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext($1)::bigint)`, key); err != nil {
+		conn.Release()
+		return nil, nil, err
+	}
+	return conn, func() {
+		uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(uctx, `SELECT pg_advisory_unlock(hashtext($1)::bigint)`, key)
+		conn.Release()
+	}, nil
+}
+
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// deleteBlobIfUnreferencedOn deletes a content-addressed blob only when no
+// snapshot row references it. Callers must already hold lockBlobDigest and
+// pass the locked connection so no second pooled connection is needed.
+func (s *Service) deleteBlobIfUnreferencedOn(ctx context.Context, q rowQuerier, digest string) {
 	if s.Blob == nil || digest == "" {
 		return
 	}
 	var n int
-	if err := s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM snapshots WHERE digest=$1 AND state IN ('active','deleting')`, digest).Scan(&n); err != nil || n > 0 {
+	if err := q.QueryRow(ctx, `SELECT count(*) FROM snapshots WHERE digest=$1 AND state IN ('active','deleting')`, digest).Scan(&n); err != nil || n > 0 {
 		return
 	}
 	_ = s.Blob.Delete(ctx, blob.ContentKey(digest))
@@ -323,6 +390,19 @@ func (s *Service) purgeSnapshot(ctx context.Context, id string) error {
 	if sn.State != "deleting" || sn.Refcount > 0 {
 		return nil
 	}
+	var lockConn *pgxpool.Conn
+	if sn.Digest != "" {
+		conn, releaseBlob, lerr := s.lockBlobDigest(ctx, sn.Digest)
+		if lerr != nil {
+			return lerr
+		}
+		lockConn = conn
+		defer releaseBlob()
+	}
+	q := rowQuerier(s.Store.Pool)
+	if lockConn != nil {
+		q = lockConn
+	}
 	workers, err := s.Store.ListWorkers(ctx)
 	if err != nil {
 		return err
@@ -347,14 +427,14 @@ func (s *Service) purgeSnapshot(ctx context.Context, id string) error {
 	}
 	if s.Blob != nil {
 		var mkey string
-		if err := s.Store.Pool.QueryRow(ctx, `SELECT COALESCE(manifest_key,'') FROM snapshots WHERE id=$1`, id).Scan(&mkey); err == nil && mkey != "" {
+		if err := q.QueryRow(ctx, `SELECT COALESCE(manifest_key,'') FROM snapshots WHERE id=$1`, id).Scan(&mkey); err == nil && mkey != "" {
 			if derr := s.Blob.Delete(ctx, mkey); derr != nil && !errors.Is(derr, blob.ErrNotFound) {
 				return derr
 			}
 		}
 		if sn.Digest != "" {
 			var refs int
-			if err := s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM snapshots WHERE digest=$1 AND id<>$2 AND state IN ('active','deleting')`, sn.Digest, id).Scan(&refs); err != nil {
+			if err := q.QueryRow(ctx, `SELECT count(*) FROM snapshots WHERE digest=$1 AND id<>$2 AND state IN ('active','deleting')`, sn.Digest, id).Scan(&refs); err != nil {
 				return err
 			}
 			if refs == 0 {
@@ -364,7 +444,12 @@ func (s *Service) purgeSnapshot(ctx context.Context, id string) error {
 			}
 		}
 	}
-	tx, err := s.Store.Pool.Begin(ctx)
+	var tx pgx.Tx
+	if lockConn != nil {
+		tx, err = lockConn.Begin(ctx)
+	} else {
+		tx, err = s.Store.Pool.Begin(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -444,10 +529,10 @@ func (s *Service) forkSlot(snapshotID string) (release func(), ok bool) {
 // Forked sandboxes share the read-only snapshot lower layer and get fresh
 // upper layers, leases, quota admission and refcount increments.
 func (s *Service) ForkSnapshot(ctx context.Context, p store.Principal, snapshotID string, count int) ([]SandboxResponse, error) {
-	if count <= 0 {
+	if count == 0 {
 		count = 1
 	}
-	if count > s.Config.MaxForkCount {
+	if count < 1 || count > s.Config.MaxForkCount {
 		return nil, errBadRequest("invalid_fork_count", fmt.Sprintf("count must be between 1 and %d", s.Config.MaxForkCount))
 	}
 	if s.Blob == nil {
@@ -473,7 +558,10 @@ func (s *Service) ForkSnapshot(ctx context.Context, p store.Principal, snapshotI
 		expires time.Time
 	}
 	var rows []forkedRow
-	reservationID := randomID("qres_", 8)
+	// The forked sandbox rows are inserted in the same transaction below as
+	// state='creating' and count toward quota; a separate reservation row
+	// would double-count them.
+	reservationID := ""
 	var sel scheduler.Selection
 	var internalTok string
 
@@ -530,11 +618,6 @@ func (s *Service) ForkSnapshot(ctx context.Context, p store.Principal, snapshotI
 		return nil, errBadRequest("invalid_request", "snapshot disk_bytes is too small")
 	}
 	if err := s.checkQuotaTxCount(ctx, tx, p.TenantID, res, int64(count)); err != nil {
-		return nil, err
-	}
-	dims, _ := json.Marshal(quotaDims{Sandboxes: int64(count), VCPUMilli: res.CPUMilli * int64(count), MemoryBytes: res.MemoryBytes * int64(count)})
-	if _, err := tx.Exec(ctx, `INSERT INTO quota_reservations (id, tenant_id, kind, dimensions, expires_at, created_at)
-		VALUES ($1,$2,'fork',$3,$4,$5)`, reservationID, p.TenantID, dims, now.Add(s.Config.ReservationTTL), now); err != nil {
 		return nil, err
 	}
 	sel, err = scheduler.SelectBatchFromDB(ctx, tx, template, res, count, now)
@@ -656,7 +739,7 @@ func (s *Service) ForkSnapshot(ctx context.Context, p store.Principal, snapshotI
 	if firstErr != nil {
 		// Clean up any worker-local successes and fail all rows atomically.
 		for id := range createdOK {
-			dctx, cancel := context.WithTimeout(ctx, s.Config.WorkerCallTimeout)
+			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.Config.WorkerCallTimeout)
 			_ = s.WorkerClient.DeleteSandbox(dctx, sel.Endpoint, internalTok, id, 1)
 			cancel()
 		}
@@ -714,6 +797,8 @@ func (s *Service) ForkSnapshot(ctx context.Context, p store.Principal, snapshotI
 }
 
 func (s *Service) failForkSandboxes(ctx context.Context, tenantID string, ids []string, reservationID string, cause error) error {
+	ctx, cancel := cleanupCtx(ctx)
+	defer cancel()
 	tx, err := s.Store.Pool.Begin(ctx)
 	if err != nil {
 		return err

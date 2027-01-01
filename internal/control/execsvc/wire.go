@@ -91,6 +91,9 @@ type RegisterRequest struct {
 	Endpoint string          `json:"endpoint"`
 	Version  string          `json:"version"`
 	Capacity json.RawMessage `json:"capacity"`
+	// Secret is the per-worker enrollment secret returned once on first
+	// registration. Required when re-registering an existing worker ID.
+	Secret string `json:"enrollment_secret,omitempty"`
 }
 
 // RegisterResponse is returned by registration.
@@ -99,6 +102,8 @@ type RegisterResponse struct {
 	InternalToken string    `json:"internal_token"`
 	ExpiresAt     time.Time `json:"expires_at"`
 	PublicKey     string    `json:"public_key"` // base64 Ed25519 verifying key
+	// EnrollmentSecret is returned only on the worker's first registration.
+	EnrollmentSecret string `json:"enrollment_secret,omitempty"`
 }
 
 // ReviewRequest is POST /internal/review (worker -> CP).
@@ -201,4 +206,23 @@ type EgressResolveResponse struct {
 // EgressEventRequest is POST /internal/egress/events (worker -> CP).
 type EgressEventRequest struct {
 	Event pegress.Event `json:"event"`
+}
+
+// PortOpenRequest is POST /internal/sandboxes/{id}/ports (CP -> worker): ask
+// the worker to bind 127.0.0.1:<ephemeral> and forward into the sandbox.
+type PortOpenRequest struct {
+	Port int    `json:"port"`
+	Name string `json:"name,omitempty"`
+}
+
+// PortOpenResponse returns the host-side binding chosen by the worker.
+type PortOpenResponse struct {
+	HostPort int    `json:"host_port"`
+	Address  string `json:"address"`
+}
+
+// PortCloseRequest is DELETE /internal/sandboxes/{id}/ports/{hostPort}
+// (CP -> worker).
+type PortCloseResponse struct {
+	HostPort int `json:"host_port"`
 }

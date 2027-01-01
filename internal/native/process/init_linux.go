@@ -27,6 +27,15 @@ const shimSandboxPath = "/.airlock/bin/airlock-sandbox"
 
 // RunInit is the entry point of `airlock-sandbox __init`.
 func RunInit() int {
+	// __init is PID 1 in the sandbox and runs with sandbox-root credentials.
+	// Make it non-dumpable before reading any untrusted input so a sandbox
+	// process cannot open /proc/1/mem and hijack it (which would yield init's
+	// capabilities and the worker control socket) on hosts with
+	// kernel.yama.ptrace_scope=0.
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		fmt.Fprintf(os.Stderr, "airlock-init: prctl(PR_SET_DUMPABLE): %v\n", err)
+		return 1
+	}
 	// fd 3 is the control socketpair end passed via ExtraFiles (no CLOEXEC).
 	// Mark it close-on-exec so forked shims/targets never inherit the control
 	// channel.
@@ -66,17 +75,18 @@ func RunInit() int {
 	}
 
 	warnings, err := rootfs.Setup(rootfs.Config{
-		Lower:             cfg.Lower,
-		Upper:             cfg.Upper,
-		Work:              cfg.Work,
-		Merged:            cfg.Merged,
-		ShimPath:          cfg.ShimPath,
-		OverlayPreMounted: cfg.OverlayPreMounted,
-		Hostname:          cfg.Hostname,
-		DevShmSizeBytes:   cfg.DevShmSizeBytes,
-		DefaultUID:        cfg.DefaultUID,
-		DefaultGID:        cfg.DefaultGID,
-		MaskPaths:         maskPaths,
+		Lower:               cfg.Lower,
+		Upper:               cfg.Upper,
+		Work:                cfg.Work,
+		Merged:              cfg.Merged,
+		ShimPath:            cfg.ShimPath,
+		OverlayPreMounted:   cfg.OverlayPreMounted,
+		Hostname:            cfg.Hostname,
+		DevShmSizeBytes:     cfg.DevShmSizeBytes,
+		DefaultUID:          cfg.DefaultUID,
+		DefaultGID:          cfg.DefaultGID,
+		MaskPaths:           maskPaths,
+		AllowDegradedMounts: cfg.AllowDegradedMounts,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "airlock-init: rootfs setup: %v\n", err)
@@ -95,11 +105,18 @@ func RunInit() int {
 		Warnings:        warnings,
 		ProtocolVersion: int(initproto.Version),
 	}
-	if abiErr == nil && abi >= 1 {
+	if abiErr == nil {
 		ready.LandlockABI = abi
+	}
+	if cfg.Landlock != nil && cfg.Landlock.Enabled {
+		if abiErr != nil || abi < landlock.RequiredABI {
+			msg := fmt.Sprintf("Landlock ABI >= %d required by policy (got abi=%d err=%v)", landlock.RequiredABI, abi, abiErr)
+			fmt.Fprintf(os.Stderr, "airlock-init: %s\n", msg)
+			_ = conn.Send(initproto.MsgError, initproto.ErrorPayload{Code: "LANDLOCK_UNAVAILABLE", Message: msg})
+			return 1
+		}
 		caps = append(caps, fmt.Sprintf("landlock:abi=%d", abi))
 	} else {
-		ready.Warnings = append(ready.Warnings, "airlock_landlock_enabled=0")
 		caps = append(caps, "landlock:disabled")
 	}
 	ready.Capabilities = caps
@@ -326,7 +343,7 @@ func (s *supervisor) startExec(body []byte, fds []int) {
 		s.sendError("EINVAL", err.Error())
 		return
 	}
-	if !validExecID(req.ExecID) {
+	if !initproto.ValidExecID(req.ExecID) {
 		closeFDs()
 		_ = s.conn.Send(initproto.MsgExecErr, initproto.ExecErr{ExecID: req.ExecID, Code: "EINVAL", Errno: int(unix.EINVAL), Message: "invalid exec_id"})
 		return
@@ -449,9 +466,8 @@ func (s *supervisor) startExec(body []byte, fds []int) {
 	_ = specFile.Close()
 	_ = gateRFile.Close()
 	_ = statusWFile.Close()
-	for i, f := range stdioFiles {
+	for _, f := range stdioFiles {
 		_ = f.Close()
-		_ = i
 	}
 	if req.TTY {
 		for _, fd := range fds[1:] {
@@ -646,20 +662,6 @@ func (s *supervisor) killAll() {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-}
-
-func validExecID(id string) bool {
-	if len(id) == 0 || len(id) > 32 {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 func mergeEnv(base, over map[string]string) map[string]string {

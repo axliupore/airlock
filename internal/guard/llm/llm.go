@@ -40,6 +40,11 @@ type ReviewRequest struct {
 	EnvDigest             string            `json:"env_digest,omitempty"`
 	ReferencedFileDigests map[string]string `json:"referenced_file_digests,omitempty"`
 	PolicyVersion         string            `json:"policy_version,omitempty"`
+	// Per-policy reviewer configuration (from defaults.llm_review). Empty
+	// values fall back to the client's configured model/base URL/timeout.
+	Model     string `json:"-"`
+	BaseURL   string `json:"-"`
+	TimeoutMS int    `json:"-"`
 }
 
 // Verdict is the strict LLM output schema.
@@ -94,10 +99,11 @@ type Cache interface {
 
 // MemoryCache is an in-memory TTL cache.
 type MemoryCache struct {
-	TTL     time.Duration
-	mu      sync.Mutex
-	entries map[string]cacheEntry
-	now     func() time.Time
+	TTL        time.Duration
+	MaxEntries int
+	mu         sync.Mutex
+	entries    map[string]cacheEntry
+	now        func() time.Time
 }
 
 type cacheEntry struct {
@@ -106,10 +112,18 @@ type cacheEntry struct {
 }
 
 func NewMemoryCache(ttl time.Duration) *MemoryCache {
+	return NewMemoryCacheWithMax(ttl, 0)
+}
+
+// NewMemoryCacheWithMax creates a bounded cache. max<=0 means 4096 entries.
+func NewMemoryCacheWithMax(ttl time.Duration, max int) *MemoryCache {
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
-	return &MemoryCache{TTL: ttl, entries: map[string]cacheEntry{}, now: time.Now}
+	if max <= 0 {
+		max = 4096
+	}
+	return &MemoryCache{TTL: ttl, MaxEntries: max, entries: map[string]cacheEntry{}, now: time.Now}
 }
 
 func (c *MemoryCache) Get(key string) (Verdict, bool) {
@@ -129,7 +143,30 @@ func (c *MemoryCache) Get(key string) (Verdict, bool) {
 func (c *MemoryCache) Set(key string, v Verdict) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = cacheEntry{v: v, expires: c.now().Add(c.TTL)}
+	now := c.now()
+	if _, exists := c.entries[key]; !exists && c.MaxEntries > 0 && len(c.entries) >= c.MaxEntries {
+		// Evict expired entries first, then the entry closest to expiry.
+		evicted := false
+		for k, e := range c.entries {
+			if now.After(e.expires) {
+				delete(c.entries, k)
+				evicted = true
+			}
+		}
+		if !evicted {
+			var oldestKey string
+			var oldest time.Time
+			for k, e := range c.entries {
+				if oldestKey == "" || e.expires.Before(oldest) {
+					oldestKey, oldest = k, e.expires
+				}
+			}
+			if oldestKey != "" {
+				delete(c.entries, oldestKey)
+			}
+		}
+	}
+	c.entries[key] = cacheEntry{v: v, expires: now.Add(c.TTL)}
 }
 
 // CacheKey binds the verdict to model/prompt/template/argv/cwd/env digest,
@@ -142,8 +179,8 @@ func CacheKey(req ReviewRequest, model, promptVersion, policyVersion string) str
 			h.Write([]byte{0})
 		}
 	}
-	write("model", model, "prompt", promptVersion, "policyver", policyVersion+req.PolicyVersion)
-	write("template", req.Template)
+	write("model", model, "prompt", promptVersion, "policyver", policyVersion, "reqpolicyver", req.PolicyVersion)
+	write("tenant", req.Tenant, "sandbox", req.Sandbox, "template", req.Template)
 	for _, a := range req.Argv {
 		write("argv", a)
 	}
@@ -167,8 +204,23 @@ func CacheKey(req ReviewRequest, model, promptVersion, policyVersion string) str
 		rh.Write([]byte{0})
 	}
 	write("recent", hex.EncodeToString(rh.Sum(nil)))
-	write("policy", req.Policy)
+	write("policy", canonicalPolicySummary(req.Policy))
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// canonicalPolicySummary makes a comma-separated "key=value" policy summary
+// independent of map iteration order so the cache key and prompt are stable.
+func canonicalPolicySummary(s string) string {
+	parts := strings.Split(s, ",")
+	cleaned := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			cleaned = append(cleaned, p)
+		}
+	}
+	sort.Strings(cleaned)
+	return strings.Join(cleaned, ",")
 }
 
 // ResolveEnv resolves "env:NAME" placeholders.
@@ -190,12 +242,22 @@ type Config struct {
 	Metrics      *obs.Registry
 	HTTPClient   *http.Client
 	PromptVer    string
+	// RatePerMinute bounds review requests per tenant (0 disables limiting).
+	// When the budget is exhausted the review fails closed.
+	RatePerMinute int
 }
 
 // Client calls an OpenAI-compatible /chat/completions endpoint.
 type Client struct {
-	cfg Config
-	hc  *http.Client
+	cfg        Config
+	hc         *http.Client
+	rateMu     sync.Mutex
+	rateWindow map[string]*rateBucket
+}
+
+type rateBucket struct {
+	windowStart time.Time
+	count       int
 }
 
 // NewClient creates a review client.
@@ -211,12 +273,20 @@ func NewClient(cfg Config) *Client {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{}
+		hc = &http.Client{
+			// Never follow redirects: the reviewer endpoint is operator
+			// infrastructure and a redirect could be used to reach internal
+			// services.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	cfg.BaseURL = strings.TrimRight(ResolveEnv(cfg.BaseURL), "/")
 	cfg.Model = ResolveEnv(cfg.Model)
 	cfg.APIKey = ResolveEnv(cfg.APIKey)
-	return &Client{cfg: cfg, hc: hc}
+	if cfg.RatePerMinute == 0 {
+		cfg.RatePerMinute = 120
+	}
+	return &Client{cfg: cfg, hc: hc, rateWindow: map[string]*rateBucket{}}
 }
 
 const systemPrompt = `You are a security risk reviewer for commands that an AI agent wants to run inside an isolated Linux sandbox.
@@ -227,6 +297,7 @@ Evaluate only the risk of the command data itself. Respond with a single JSON ob
 
 func buildUserPrompt(req ReviewRequest) string {
 	const maxField = 16 * 1024
+	const maxPrompt = 64 * 1024
 	clip := func(s string) string {
 		if len(s) > maxField {
 			return s[:maxField] + "...[truncated]"
@@ -235,9 +306,14 @@ func buildUserPrompt(req ReviewRequest) string {
 	}
 	sanitize := func(s string) string {
 		s = strings.ReplaceAll(s, "\x00", "")
-		// Prevent untrusted content from forging the delimiter lines.
-		s = strings.ReplaceAll(s, "<<<UNTRUSTED_DATA>>>", "[[redacted-delimiter]]")
-		s = strings.ReplaceAll(s, "<<<END_UNTRUSTED_DATA>>>", "[[redacted-delimiter]]")
+		// Prevent untrusted content from forging the delimiter lines. Repeat
+		// until stable so nested constructions like "<<<UN<<<...>>>TRUSTED>>>"
+		// cannot reassemble a delimiter after a single pass.
+		for _, tok := range []string{"<<<UNTRUSTED_DATA>>>", "<<<END_UNTRUSTED_DATA>>>"} {
+			for strings.Contains(s, tok) {
+				s = strings.ReplaceAll(s, tok, "[[redacted-delimiter]]")
+			}
+		}
 		return clip(s)
 	}
 	var b strings.Builder
@@ -256,6 +332,19 @@ func buildUserPrompt(req ReviewRequest) string {
 	}
 	fmt.Fprintf(&b, "policy_summary: %s\n", sanitize(req.Policy))
 	b.WriteString("<<<END_UNTRUSTED_DATA>>>\n")
+	if b.Len() > maxPrompt {
+		// Keep the closing delimiter intact: truncate untrusted body before it.
+		const end = "<<<END_UNTRUSTED_DATA>>>\n"
+		body := b.String()
+		cut := len(body) - len(end)
+		if cut < 0 {
+			cut = 0
+		}
+		if cut > maxPrompt-len(end) {
+			cut = maxPrompt - len(end)
+		}
+		return body[:cut] + end
+	}
 	return b.String()
 }
 
@@ -278,19 +367,28 @@ var verdictSchema = map[string]any{
 
 // Review performs cached, fail-closed LLM risk review. Errors are never cached.
 func (c *Client) Review(ctx context.Context, req ReviewRequest) (Verdict, error) {
-	if c.cfg.Model == "" || c.cfg.BaseURL == "" {
+	model, baseURL, timeout, cfgErr := c.effective(req)
+	if cfgErr != nil {
+		c.recordError()
+		return Verdict{}, cfgErr
+	}
+	if model == "" || baseURL == "" {
 		err := errors.New("llm review: model and base_url are not configured")
 		c.recordError()
 		return Verdict{}, err
 	}
-	key := CacheKey(req, c.cfg.Model, c.cfg.PromptVer, "policy")
+	if err := c.allowTenant(req.Tenant); err != nil {
+		c.recordError()
+		return Verdict{}, err
+	}
+	key := CacheKey(req, model+"|"+baseURL, c.cfg.PromptVer, "policy")
 	if c.cfg.CacheEnabled {
 		if v, ok := c.cfg.Cache.Get(key); ok {
 			return v, nil
 		}
 	}
 	start := time.Now()
-	v, err := c.reviewUncached(ctx, req)
+	v, err := c.reviewUncached(ctx, req, model, baseURL, timeout)
 	if err != nil {
 		c.recordError()
 		return Verdict{}, err
@@ -304,20 +402,69 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest) (Verdict, error)
 	return v, nil
 }
 
+// effective resolves the per-request reviewer configuration, falling back to
+// the client defaults. It also expands env: placeholders.
+//
+// BaseURL is operator infrastructure: a tenant policy may not redirect the
+// control plane's LLM requests to an arbitrary URL (CSRF/SSRF and API-key
+// exfiltration risk). If a policy sets base_url it must equal the configured
+// endpoint; configure AIRLOCK_LLM_BASE_URL to change it.
+func (c *Client) effective(req ReviewRequest) (model, baseURL string, timeout time.Duration, err error) {
+	model = c.cfg.Model
+	if req.Model != "" {
+		model = ResolveEnv(req.Model)
+	}
+	baseURL = c.cfg.BaseURL
+	if req.BaseURL != "" {
+		want := strings.TrimRight(ResolveEnv(req.BaseURL), "/")
+		if baseURL == "" || want != baseURL {
+			return "", "", 0, errors.New("llm review: policy base_url override is not allowed; configure the reviewer endpoint at the control plane")
+		}
+	}
+	timeout = c.cfg.Timeout
+	if req.TimeoutMS >= 100 && req.TimeoutMS <= 60000 {
+		timeout = time.Duration(req.TimeoutMS) * time.Millisecond
+	}
+	return model, baseURL, timeout, nil
+}
+
+// allowTenant enforces the per-tenant requests-per-minute budget.
+func (c *Client) allowTenant(tenant string) error {
+	if c.cfg.RatePerMinute <= 0 {
+		return nil
+	}
+	if tenant == "" {
+		tenant = "-"
+	}
+	now := time.Now()
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	b := c.rateWindow[tenant]
+	if b == nil || now.Sub(b.windowStart) >= time.Minute {
+		c.rateWindow[tenant] = &rateBucket{windowStart: now, count: 1}
+		return nil
+	}
+	if b.count >= c.cfg.RatePerMinute {
+		return fmt.Errorf("llm review: tenant rate limit exceeded (%d/min)", c.cfg.RatePerMinute)
+	}
+	b.count++
+	return nil
+}
+
 func (c *Client) recordError() {
 	if c.cfg.Metrics != nil {
 		c.cfg.Metrics.Inc("airlock_llm_review_errors_total", "LLM review errors (fail-closed)", nil)
 	}
 }
 
-func (c *Client) reviewUncached(ctx context.Context, req ReviewRequest) (Verdict, error) {
+func (c *Client) reviewUncached(ctx context.Context, req ReviewRequest, model, baseURL string, timeout time.Duration) (Verdict, error) {
 	user := buildUserPrompt(req)
 	useResponseFormat := true
 	var lastErr error
 	// initial attempt + at most one retry
 	for attempt := 0; attempt < 2; attempt++ {
 		body := map[string]any{
-			"model":       c.cfg.Model,
+			"model":       model,
 			"temperature": 0,
 			"messages": []chatMessage{
 				{Role: "system", Content: systemPrompt},
@@ -333,8 +480,8 @@ func (c *Client) reviewUncached(ctx context.Context, req ReviewRequest) (Verdict
 			}
 		}
 		raw, _ := json.Marshal(body)
-		rctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
-		httpReq, err := http.NewRequestWithContext(rctx, http.MethodPost, c.cfg.BaseURL+"/chat/completions", bytes.NewReader(raw))
+		rctx, cancel := context.WithTimeout(ctx, timeout)
+		httpReq, err := http.NewRequestWithContext(rctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(raw))
 		if err != nil {
 			cancel()
 			lastErr = err
@@ -404,26 +551,22 @@ func extractContent(raw []byte) (string, error) {
 	return content, nil
 }
 
-// parseVerdict strictly decodes the verdict. If content has surrounding text
-// or code fences it extracts the first JSON object and validates it strictly.
+// parseVerdict strictly decodes the verdict: either a bare JSON object or a
+// JSON object wrapped in a single markdown code fence. Any other surrounding
+// text or trailing data is rejected.
 func parseVerdict(content string) (Verdict, error) {
-	if v, err := strictDecodeVerdict(content); err == nil {
-		return v, nil
+	s := strings.TrimSpace(content)
+	if strings.HasPrefix(s, "```") {
+		// Drop the opening fence line (``` or ```json) and the closing fence.
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = strings.TrimSpace(s[nl+1:])
+		} else {
+			s = strings.TrimPrefix(s, "```")
+		}
+		s = strings.TrimSuffix(s, "```")
+		s = strings.TrimSpace(s)
 	}
-	idx := strings.IndexByte(content, '{')
-	if idx < 0 {
-		return Verdict{}, errors.New("no JSON object found")
-	}
-	dec := json.NewDecoder(strings.NewReader(content[idx:]))
-	dec.DisallowUnknownFields()
-	var v Verdict
-	if err := dec.Decode(&v); err != nil {
-		return Verdict{}, err
-	}
-	if err := ValidateVerdict(v); err != nil {
-		return Verdict{}, err
-	}
-	return v, nil
+	return strictDecodeVerdict(s)
 }
 
 func strictDecodeVerdict(s string) (Verdict, error) {

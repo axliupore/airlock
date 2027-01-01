@@ -79,8 +79,11 @@ func (e *Engine) Evaluate(ctx context.Context, doc policy.Document, policyDigest
 				Tenant: in.Tenant, Template: in.Template, Sandbox: in.Sandbox,
 				Argv: in.Argv, Cwd: in.Cwd, ShellAST: sig.ShellAST,
 				StaticTags: sig.RiskTags, RecentCommands: in.RecentCommands,
-				Policy: in.PolicySummary, EnvDigest: in.EnvDigest,
+				Policy: canonicalPolicySummary(in.PolicySummary), EnvDigest: in.EnvDigest,
 				ReferencedFileDigests: in.ReferencedFileDigests, PolicyVersion: policyDigest,
+				Model:     doc.Defaults.LLMReview.Model,
+				BaseURL:   doc.Defaults.LLMReview.BaseURL,
+				TimeoutMS: doc.Defaults.LLMReview.TimeoutMS,
 			}
 			verdict, err := e.LLM.Review(ctx, req)
 			if err != nil {
@@ -119,6 +122,24 @@ func (e *Engine) Evaluate(ctx context.Context, doc policy.Document, policyDigest
 	}
 	dec.Tags = dedupe(dec.Tags)
 	return dec
+}
+
+// canonicalPolicySummary sorts a comma-separated "key=value" summary so its
+// order does not depend on Go map iteration (stable prompts and cache keys).
+func canonicalPolicySummary(s string) string {
+	if s == "" {
+		return ""
+	}
+	parts := strings.Split(s, ",")
+	out := parts[:0]
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
 }
 
 func (e *Engine) applyLLMError(dec *Decision, doc policy.Document, msg string) {

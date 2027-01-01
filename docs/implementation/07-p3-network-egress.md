@@ -2,6 +2,14 @@
 
 对应 DESIGN.md：4.11、6.6、6.8 红队 15–19（#14 的 seccomp 部分在步骤 03 完成）。
 
+> **实现更新（加固后）**：下面的步骤保留了当初的设计叙述；当前实现已改为
+> 每 worker 独立的 nft 表 `airlock_<tag>`、veth 前缀 `al<tag>-*` / `sb<tag>-*`
+> （tag = sha256(worker-id) 前 4 位 hex），默认 IPAM 网段按 worker 派生
+> （10.16–215.0.0/16，可用 `--network-cidr` 覆盖），nft 规则只允许本 worker
+> 网段访问代理端口；Detach/GC 只处理本 worker 拥有的对象。egress proxy 的
+> CONNECT 还要求 TLS SNI 与目标 host 一致（非 TLS 默认拒绝），字节配额是
+> 每沙箱/每日在 worker 内原子共享的硬上限。详见 `docs/threat-model.md`。
+
 ## 目标
 
 完成沙箱网络两种模式：`none`（默认无网）与 `proxy`（仅通过宿主 egress 代理按域名白名单出网），并具备 SSRF/DNS rebinding 防护、字节计量与审计。

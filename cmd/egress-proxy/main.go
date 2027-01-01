@@ -54,7 +54,7 @@ func splitCSV(s string) []string {
 func main() {
 	var (
 		listen      = flag.String("listen", "0.0.0.0:3128", "listen address (must be reachable from sandbox veths, not 127.0.0.1)")
-		cidrs       = flag.String("allowed-client-cidrs", "10.200.0.0/16", "comma-separated client CIDRs allowed to use the proxy")
+		cidrs       = flag.String("allowed-client-cidrs", "", "comma-separated client CIDRs allowed to use the proxy; must match the worker's --network-cidr (required unless --dev-allow-loopback)")
 		devLoopback = flag.Bool("dev-allow-loopback", false, "allow loopback clients (local testing only)")
 		allowHosts  = flag.String("allow-hosts", "pypi.org,files.pythonhosted.org,pypi.python.org", "comma-separated domain allowlist")
 		ports       = flag.String("allowed-ports", "80,443", "comma-separated allowed target ports")

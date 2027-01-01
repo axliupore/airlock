@@ -38,14 +38,39 @@ jobs:
         run: |
           go build ./cmd/airlock-sandbox ./cmd/airlockd ./cmd/airlock-worker ./cmd/airlock ./cmd/airlock-mcp ./cmd/egress-proxy ./examples/agent ./tools/evalguard ./benchmarks/cmd/parsebench
 
-  integration-docker:
-    name: privileged Docker integration (best effort)
+  integration-control:
+    name: control-plane integration (Postgres)
     runs-on: ubuntu-24.04
-    # GitHub-hosted runners can run privileged containers but nested kernel
-    # features (overlay-on-overlay, loop devices, userns, nftables) vary by
-    # runner image; this job is indicative and not required. Use a self-hosted
-    # Ubuntu 24.04 VM job below for required integration gating.
-    continue-on-error: true
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      AIRLOCK_TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/airlock_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - name: control-plane integration tests (required)
+        run: go test -tags integration -count=1 -timeout 300s ./internal/control/...
+
+  integration-docker:
+    name: privileged Docker integration
+    runs-on: ubuntu-24.04
+    # Required: native/worker/redteam integration must pass before merge.
+    # Tests explicitly skip capabilities the runner kernel does not expose;
+    # the self-hosted VM job below runs them without skips.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -75,8 +100,8 @@ jobs:
     # with root/sudo, Docker (for template build), loop devices, cgroup v2,
     # and Postgres reachable for control-plane integration tests.
     runs-on: [self-hosted, linux, airlock-vm]
-    # Until a self-hosted runner is attached, do not block PRs; the job still
-    # runs and prints capability-probe failures/skips when a runner exists.
+    # This job needs a self-hosted runner. It is advisory until the runner is
+    # attached; the Docker job above is the required native integration gate.
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4

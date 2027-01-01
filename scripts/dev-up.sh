@@ -81,6 +81,9 @@ ON CONFLICT (id) DO NOTHING;
 INSERT INTO templates (name, version, manifest)
 VALUES ('python', '3.12-v1', '{"name":"python","version":"3.12-v1","workdir":"/workspace","env":{"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LANG":"C.UTF-8"},"resources":{"cpu_milli":1000,"memory_bytes":134217728,"pids_limit":64,"disk_bytes":67108864}}'::jsonb)
 ON CONFLICT (name, version) DO NOTHING;
+INSERT INTO tenant_quotas (tenant_id, quotas)
+VALUES ('t1', '{"max_sandboxes":20,"max_vcpu_milli":16000,"max_memory_bytes":17179869184,"max_snapshots":100,"max_snapshot_bytes":10737418240,"egress_bytes_per_day":1073741824,"exec_per_min":10000}'::jsonb)
+ON CONFLICT (tenant_id) DO NOTHING;
 SQL
 
 MODE="native"
@@ -90,6 +93,7 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" = "0" ]; then
     mkdir -p /run/airlock /sys/fs/cgroup/airlock.slice "$DEV_DIR/templates"
     ln -sfn "$ROOT/templates/python/build" "$DEV_DIR/templates/python"
     nohup ./bin/airlock-worker --worker-id "$WORKER_ID" --state-dir /run/airlock \
+      --enrollment-secret-file "$DEV_DIR/state/worker-enrollment.secret" \
       --cgroup-root /sys/fs/cgroup/airlock.slice --init-binary "$ROOT/bin/airlock-sandbox" \
       --templates-dir "$DEV_DIR/templates" --listen 127.0.0.1:9091 --endpoint http://127.0.0.1:9091 \
       --control-url "$CP_URL" --worker-token "$WORKER_TOKEN" --disk-mode loop --overlay-mode init \

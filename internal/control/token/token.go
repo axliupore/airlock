@@ -23,11 +23,12 @@ const (
 	TypeInternal = "internal"
 	TypeWorker   = "worker"
 
-	ScopeExec      = "exec"
-	ScopeSandboxRW = "sandbox:rw"
-	ScopeAdmin     = "admin"
-	ScopeWorker    = "worker"
-	ScopeInternal  = "internal"
+	ScopeExec        = "exec"
+	ScopeSandboxRW   = "sandbox:rw"
+	ScopePolicyWrite = "policy:write"
+	ScopeAdmin       = "admin"
+	ScopeWorker      = "worker"
+	ScopeInternal    = "internal"
 )
 
 var (
@@ -44,6 +45,7 @@ type Claims struct {
 	WorkerID  string   `json:"worker_id,omitempty"`
 	Scopes    []string `json:"scopes,omitempty"`
 	IssuedAt  int64    `json:"iat"`
+	NotBefore int64    `json:"nbf,omitempty"`
 	ExpiresAt int64    `json:"exp"`
 	ID        string   `json:"jti,omitempty"`
 }
@@ -182,8 +184,19 @@ func (v *Verifier) Verify(tok string) (Claims, error) {
 	if c.Type == "" || c.ExpiresAt == 0 {
 		return c, ErrInvalid
 	}
-	if time.Now().Unix() >= c.ExpiresAt {
+	now := time.Now().Unix()
+	const clockSkew = 60 // seconds of tolerated clock skew
+	if c.IssuedAt == 0 || c.IssuedAt > now+clockSkew {
+		return c, ErrInvalid
+	}
+	if c.NotBefore > now+clockSkew {
+		return c, ErrInvalid
+	}
+	if now >= c.ExpiresAt {
 		return c, ErrExpired
+	}
+	if c.ExpiresAt <= c.IssuedAt {
+		return c, ErrInvalid
 	}
 	return c, nil
 }

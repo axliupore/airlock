@@ -238,7 +238,7 @@ func TestControlPlaneWorkerWebSocketExecEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc.Blob = blobStore
-	apiSrv := api.NewServer(svc, api.Config{WorkerBootstrapToken: bootstrap, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	apiSrv := api.NewServer(svc, api.Config{WorkerBootstrapToken: bootstrap, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), MetricsPublic: true})
 	apiTS := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(apiTS.Close)
 
@@ -265,11 +265,11 @@ func TestControlPlaneWorkerWebSocketExecEndToEnd(t *testing.T) {
 	if err := st.CreateTenant(ctx, "t1", "tenant one"); err != nil {
 		t.Fatal(err)
 	}
-	apiKey, apiKeyID, err := st.CreateAPIKey(ctx, "t1", []string{"sandbox:rw", "approval:write", "audit:read"})
+	apiKey, apiKeyID, err := st.CreateAPIKey(ctx, "t1", []string{"sandbox:rw", "approval:write", "audit:read", "policy:write"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmpl := `{"name":"python","version":"3.12-v1","workdir":"/workspace","env":{"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LANG":"C.UTF-8"},"resources":{"cpu_milli":1000,"memory_bytes":134217728,"pids_limit":64,"disk_bytes":67108864}}`
+	tmpl := `{"name":"python","version":"3.12-v1","workdir":"/workspace","env":{"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LANG":"C.UTF-8"},"resources":{"cpu_milli":1000,"memory_bytes":134217728,"pids_limit":64,"disk_bytes":268435456}}`
 	if err := st.UpsertTemplate(ctx, "python", "3.12-v1", json.RawMessage(tmpl)); err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +323,7 @@ func TestControlPlaneWorkerWebSocketExecEndToEnd(t *testing.T) {
 	// Create sandbox via CP -> warm claim on real worker.
 	status, body := httpDo(http.MethodPost, apiTS.URL+"/v1/sandboxes", map[string]any{
 		"template": "python", "ttl_seconds": 120,
-		"resources": map[string]any{"cpu_milli": 1000, "memory_bytes": 128 << 20, "pids_limit": 64, "disk_bytes": 64 << 20},
+		"resources": map[string]any{"cpu_milli": 1000, "memory_bytes": 128 << 20, "pids_limit": 64},
 	}, apiHeaders)
 	if status != 201 {
 		t.Fatalf("create sandbox status=%d body=%s", status, body)

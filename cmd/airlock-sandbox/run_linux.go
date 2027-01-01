@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/axliupore/airlock/internal/native/landlock"
 	"github.com/axliupore/airlock/internal/worker"
 	"github.com/axliupore/airlock/pkg/runtime"
 )
@@ -36,6 +37,8 @@ func runCLI(args []string) int {
 	diskMB := fs.Int64("disk-mb", 64, "writable disk hard limit in MiB")
 	cpuMilli := fs.Int64("cpu-milli", 1000, "CPU limit in milli-CPU")
 	verbose := fs.Bool("verbose", false, "enable worker diagnostics on stderr")
+	disableLandlock := fs.Bool("disable-landlock", false, "development only: disable Landlock enforcement (default is fail-closed ABI >= 3)")
+	allowDegraded := fs.Bool("allow-degraded-mounts", false, "development only: accept failed read-only/mask remounts")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -87,18 +90,21 @@ func runCLI(args []string) int {
 			},
 			DefaultUID: 0,
 			DefaultGID: 0,
+			Landlock:   landlock.DefaultPolicy(),
 		}
 	}
 
 	cfg := worker.Config{
-		StateDir:         *stateDir,
-		CgroupRoot:       *cgroupRoot,
-		WorkerName:       *workerName,
-		InitBinary:       exe,
-		DiskMode:         *diskMode,
-		OverlayMode:      *overlayMode,
-		ExtraTemplates:   extra,
-		DefaultResources: runtime.Resources{CPUMilli: *cpuMilli, MemoryBytes: *memMB << 20, PidsLimit: *pids, DiskBytes: *diskMB << 20},
+		StateDir:            *stateDir,
+		CgroupRoot:          *cgroupRoot,
+		WorkerName:          *workerName,
+		InitBinary:          exe,
+		DiskMode:            *diskMode,
+		OverlayMode:         *overlayMode,
+		DisableLandlock:     *disableLandlock,
+		AllowDegradedMounts: *allowDegraded,
+		ExtraTemplates:      extra,
+		DefaultResources:    runtime.Resources{CPUMilli: *cpuMilli, MemoryBytes: *memMB << 20, PidsLimit: *pids, DiskBytes: *diskMB << 20},
 	}
 	mgr, err := worker.NewManager(cfg)
 	if err != nil {

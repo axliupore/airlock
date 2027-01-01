@@ -11,22 +11,23 @@ import (
 
 // InitConfig is written to the config fd (fd 4) passed to __init.
 type InitConfig struct {
-	Lower             []string          `json:"lower"`
-	Upper             string            `json:"upper"`
-	Work              string            `json:"work"`
-	Merged            string            `json:"merged"`
-	ShimPath          string            `json:"shim_path"`
-	OverlayPreMounted bool              `json:"overlay_pre_mounted,omitempty"`
-	Hostname          string            `json:"hostname"`
-	Workdir           string            `json:"workdir"`
-	Env               map[string]string `json:"env,omitempty"`
-	DefaultUID        uint32            `json:"default_uid,omitempty"`
-	DefaultGID        uint32            `json:"default_gid,omitempty"`
-	Seccomp           *seccomp.Profile  `json:"seccomp,omitempty"`
-	Landlock          *landlock.Policy  `json:"landlock,omitempty"`
-	DevShmSizeBytes   int64             `json:"dev_shm_size_bytes,omitempty"`
-	MaskPaths         []string          `json:"mask_paths,omitempty"`
-	FileNoSymlinks    bool              `json:"file_no_symlinks,omitempty"`
+	Lower               []string          `json:"lower"`
+	Upper               string            `json:"upper"`
+	Work                string            `json:"work"`
+	Merged              string            `json:"merged"`
+	ShimPath            string            `json:"shim_path"`
+	OverlayPreMounted   bool              `json:"overlay_pre_mounted,omitempty"`
+	Hostname            string            `json:"hostname"`
+	Workdir             string            `json:"workdir"`
+	Env                 map[string]string `json:"env,omitempty"`
+	DefaultUID          uint32            `json:"default_uid,omitempty"`
+	DefaultGID          uint32            `json:"default_gid,omitempty"`
+	Seccomp             *seccomp.Profile  `json:"seccomp,omitempty"`
+	Landlock            *landlock.Policy  `json:"landlock,omitempty"`
+	DevShmSizeBytes     int64             `json:"dev_shm_size_bytes,omitempty"`
+	MaskPaths           []string          `json:"mask_paths,omitempty"`
+	FileNoSymlinks      bool              `json:"file_no_symlinks,omitempty"`
+	AllowDegradedMounts bool              `json:"allow_degraded_mounts,omitempty"`
 }
 
 // Identity is the uid/gid the exec target should run as inside the userns.

@@ -4,6 +4,8 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +18,10 @@ import (
 	"github.com/axliupore/airlock/internal/control/execsvc"
 	"github.com/axliupore/airlock/internal/native/snapshot"
 )
+
+// maxSnapshotLayerBytes caps the compressed snapshot layer accepted by a
+// worker. Layers are spooled to a temp file while their digest is verified.
+const maxSnapshotLayerBytes = 2 << 30
 
 func validLayerDigest(d string) bool {
 	if len(d) != 64 {
@@ -61,11 +67,46 @@ func (m *Manager) InstallSnapshotLayer(ctx context.Context, digest string, r io.
 		_, _ = io.Copy(io.Discard, r)
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 		return err
 	}
-	_ = os.Chmod(filepath.Dir(dir), 0o755)
-	if err := snapshot.ExtractStream(ctx, r, dir, int(m.cfg.SnapshotUID), int(m.cfg.SnapshotUID)); err != nil {
+	if err := os.Chmod(filepath.Dir(dir), 0o700); err != nil {
+		return err
+	}
+	// Spool the compressed stream to a worker-only temp file while hashing it,
+	// so the content actually extracted is the content that matches digest.
+	tmpDir := filepath.Join(m.cfg.StateDir, "snapshot-tmp")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(tmpDir, "layer-*.tar.zst")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(r, maxSnapshotLayerBytes+1))
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if n > maxSnapshotLayerBytes {
+		return fmt.Errorf("worker: snapshot layer exceeds %d bytes", int64(maxSnapshotLayerBytes))
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if got != digest {
+		return fmt.Errorf("worker: snapshot layer digest mismatch: got %s want %s", got, digest)
+	}
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := snapshot.ExtractStream(ctx, f, dir, int(m.cfg.SnapshotUID), int(m.cfg.SnapshotUID)); err != nil {
 		return err
 	}
 	return nil

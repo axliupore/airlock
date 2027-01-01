@@ -13,6 +13,8 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -33,12 +35,20 @@ type AgentConfig struct {
 	HeartbeatInterval time.Duration
 	ReconcileInterval time.Duration
 	LeaseTTL          time.Duration
-	CPUMilli          int64
-	MemoryBytes       int64
-	MaxSandboxes      int64
-	Templates         []string
-	Client            *http.Client
-	Logger            *slog.Logger
+	// StateDir is where the per-worker enrollment secret (returned once by
+	// the CP on first registration) is persisted so worker restarts can
+	// re-register without the shared bootstrap token being sufficient.
+	StateDir string
+	// EnrollmentSecretFile overrides the enrollment-secret location. When
+	// empty the secret is stored under StateDir, which may be a tmpfs; set
+	// this to a persistent path so a reboot does not strand the worker.
+	EnrollmentSecretFile string
+	CPUMilli             int64
+	MemoryBytes          int64
+	MaxSandboxes         int64
+	Templates            []string
+	Client               *http.Client
+	Logger               *slog.Logger
 }
 
 func (c AgentConfig) withDefaults() AgentConfig {
@@ -77,12 +87,13 @@ type Agent struct {
 	server *Server
 	client *http.Client
 
-	mu         sync.Mutex
-	token      string
-	verifier   *token.Verifier
-	leases     map[string]agentLease
-	failures   []execsvc.ReconcileFailure
-	registered bool
+	mu           sync.Mutex
+	token        string
+	verifier     *token.Verifier
+	leases       map[string]agentLease
+	failures     []execsvc.ReconcileFailure
+	registered   bool
+	enrollSecret string
 }
 
 // NewAgent creates an Agent and installs it as the server's ControlClient.
@@ -99,7 +110,11 @@ func NewAgent(mgr *Manager, server *Server, cfg AgentConfig) *Agent {
 	}
 	client := cfg.Client
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = &http.Client{
+			Timeout: 10 * time.Second,
+			// Never follow redirects from the control plane (or to it).
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	a := &Agent{cfg: cfg, mgr: mgr, server: server, client: client, leases: make(map[string]agentLease)}
 	if server.getControl() == nil {
@@ -198,7 +213,7 @@ func (a *Agent) Register(ctx context.Context) error {
 		"cpu_milli": a.cfg.CPUMilli, "memory_bytes": a.cfg.MemoryBytes,
 		"max_sandboxes": a.cfg.MaxSandboxes, "templates": a.cfg.Templates,
 	})
-	req := execsvc.RegisterRequest{ID: a.cfg.WorkerID, Endpoint: a.cfg.Endpoint, Version: a.cfg.Version, Capacity: capRaw}
+	req := execsvc.RegisterRequest{ID: a.cfg.WorkerID, Endpoint: a.cfg.Endpoint, Version: a.cfg.Version, Capacity: capRaw, Secret: a.loadEnrollmentSecret()}
 	status, raw, err := a.doRaw(ctx, http.MethodPost, "/internal/workers/register", a.cfg.BootstrapToken, req)
 	if err != nil {
 		return err
@@ -225,8 +240,61 @@ func (a *Agent) Register(ctx context.Context) error {
 	a.verifier = verifier
 	a.registered = true
 	a.mu.Unlock()
+	if resp.EnrollmentSecret != "" {
+		a.mu.Lock()
+		a.enrollSecret = resp.EnrollmentSecret
+		a.mu.Unlock()
+		if err := a.persistEnrollmentSecret(resp.EnrollmentSecret); err != nil {
+			return fmt.Errorf("cp register: persist enrollment secret: %w", err)
+		}
+	}
 	a.server.SetVerifier(verifier)
 	return nil
+}
+
+func (a *Agent) enrollmentSecretPath() string {
+	if a.cfg.EnrollmentSecretFile != "" {
+		p := a.cfg.EnrollmentSecretFile
+		if abs, err := filepath.Abs(p); err == nil {
+			return abs
+		}
+		return p
+	}
+	if a.cfg.StateDir == "" {
+		return ""
+	}
+	return filepath.Join(a.cfg.StateDir, "worker-enrollment.secret")
+}
+
+// loadEnrollmentSecret returns the persisted (or in-memory) per-worker secret.
+func (a *Agent) loadEnrollmentSecret() string {
+	if p := a.enrollmentSecretPath(); p != "" {
+		if raw, err := os.ReadFile(p); err == nil {
+			if s := strings.TrimSpace(string(raw)); s != "" {
+				return s
+			}
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.enrollSecret
+}
+
+// persistEnrollmentSecret stores the enrollment secret with 0600 permissions
+// via an atomic rename. A persistence failure is surfaced to the caller.
+func (a *Agent) persistEnrollmentSecret(secret string) error {
+	p := a.enrollmentSecretPath()
+	if p == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, []byte(secret+"\n"), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
 }
 
 func (a *Agent) removeLease(id string) {

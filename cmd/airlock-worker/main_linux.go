@@ -22,6 +22,14 @@ import (
 	"github.com/axliupore/airlock/internal/worker"
 )
 
+func envBool(env string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(env))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
 func envOr(v, env, def string) string {
 	if v != "" {
 		return v
@@ -34,28 +42,41 @@ func envOr(v, env, def string) string {
 
 func main() {
 	var (
-		workerID   = flag.String("worker-id", "w-dev-1", "worker id")
-		stateDir   = flag.String("state-dir", "/run/airlock", "worker state directory")
-		cgroupRoot = flag.String("cgroup-root", "/sys/fs/cgroup/airlock.slice", "cgroup v2 parent slice")
-		initBinary = flag.String("init-binary", "", "path to airlock-sandbox binary (default: current executable if it supports __init?)")
-		templates  = flag.String("templates-dir", "/var/lib/airlock/templates", "templates directory (<dir>/<name>/manifest.json)")
-		listenAddr = flag.String("listen", "127.0.0.1:9091", "worker HTTP listen address")
-		endpoint   = flag.String("endpoint", "", "advertised worker URL (default http://<listen>)")
-		cpURL      = flag.String("control-url", "", "control plane URL (env AIRLOCK_CONTROL_URL)")
-		bootstrap  = flag.String("worker-token", "", "bootstrap worker token (env AIRLOCK_WORKER_TOKEN)")
-		diskMode   = flag.String("disk-mode", "loop", "disk mode: loop|tmpfs")
-		overlay    = flag.String("overlay-mode", "init", "overlay mode: init|worker")
-		warmSpec   = flag.String("warm", "", "warm pool targets, e.g. python=2 (comma separated)")
-		version    = flag.String("version", "0.1.0-dev", "worker version")
-		hbMS       = flag.Int("heartbeat-ms", 2000, "heartbeat interval ms")
-		recMS      = flag.Int("reconcile-ms", 2000, "reconcile interval ms")
-		cpuMilli   = flag.Int64("cpu-milli", 4000, "worker schedulable CPU capacity in millicores")
-		memBytes   = flag.Int64("memory-bytes", 8<<30, "worker schedulable memory capacity in bytes")
-		maxSbx     = flag.Int64("max-sandboxes", 100, "worker schedulable sandbox count capacity")
-		proxyPort  = flag.Int("proxy-port", 3128, "egress proxy port allowed by the nftables guard and used by the embedded proxy")
-		embedProxy = flag.Bool("embedded-egress-proxy", true, "run the policy-aware egress proxy inside the worker (disable if using the standalone egress-proxy)")
+		workerID            = flag.String("worker-id", "w-dev-1", "worker id")
+		stateDir            = flag.String("state-dir", "/run/airlock", "worker state directory")
+		cgroupRoot          = flag.String("cgroup-root", "/sys/fs/cgroup/airlock.slice", "cgroup v2 parent slice")
+		initBinary          = flag.String("init-binary", "", "path to airlock-sandbox binary (default: current executable if it supports __init?)")
+		templates           = flag.String("templates-dir", "/var/lib/airlock/templates", "templates directory (<dir>/<name>/manifest.json)")
+		listenAddr          = flag.String("listen", "127.0.0.1:9091", "worker HTTP listen address")
+		endpoint            = flag.String("endpoint", "", "advertised worker URL (default http://<listen>)")
+		cpURL               = flag.String("control-url", "", "control plane URL (env AIRLOCK_CONTROL_URL)")
+		bootstrap           = flag.String("worker-token", "", "bootstrap worker token (env AIRLOCK_WORKER_TOKEN)")
+		diskMode            = flag.String("disk-mode", "loop", "disk mode: loop|tmpfs")
+		overlay             = flag.String("overlay-mode", "init", "overlay mode: init|worker")
+		warmSpec            = flag.String("warm", "", "warm pool targets, e.g. python=2 (comma separated)")
+		version             = flag.String("version", "0.1.0-dev", "worker version")
+		hbMS                = flag.Int("heartbeat-ms", 2000, "heartbeat interval ms")
+		recMS               = flag.Int("reconcile-ms", 2000, "reconcile interval ms")
+		cpuMilli            = flag.Int64("cpu-milli", 4000, "worker schedulable CPU capacity in millicores")
+		memBytes            = flag.Int64("memory-bytes", 8<<30, "worker schedulable memory capacity in bytes")
+		maxSbx              = flag.Int64("max-sandboxes", 100, "worker schedulable sandbox count capacity")
+		proxyPort           = flag.Int("proxy-port", 3128, "egress proxy port allowed by the nftables guard and used by the embedded proxy")
+		embedProxy          = flag.Bool("embedded-egress-proxy", true, "run the policy-aware egress proxy inside the worker (disable if using the standalone egress-proxy)")
+		disableLandlock     = flag.Bool("disable-landlock", false, "explicitly disable Landlock enforcement (development only; default fails closed when Landlock ABI >= 3 is unavailable)")
+		allowDegradedMounts = flag.Bool("allow-degraded-mounts", false, "explicitly accept failed read-only/mask remounts (development only; default fails closed)")
+		networkCIDR         = flag.String("network-cidr", "", "IPv4 /16 CIDR for proxy-mode veth IPAM (default: derived per worker id; env AIRLOCK_NETWORK_CIDR)")
+		enrollmentFile      = flag.String("enrollment-secret-file", "", "file holding the per-worker enrollment secret (default: <state-dir>/worker-enrollment.secret; use a persistent path if state-dir is tmpfs)")
 	)
 	flag.Parse()
+	if envBool("AIRLOCK_DISABLE_LANDLOCK") {
+		*disableLandlock = true
+	}
+	if envBool("AIRLOCK_ALLOW_DEGRADED_MOUNTS") {
+		*allowDegradedMounts = true
+	}
+	if *networkCIDR == "" {
+		*networkCIDR = os.Getenv("AIRLOCK_NETWORK_CIDR")
+	}
 	if *initBinary == "" {
 		exe, err := os.Executable()
 		if err != nil {
@@ -92,7 +113,8 @@ func main() {
 		StateDir: *stateDir, CgroupRoot: *cgroupRoot, WorkerName: *workerID,
 		InitBinary: *initBinary, TemplatesDir: *templates,
 		DiskMode: *diskMode, OverlayMode: *overlay, WarmPool: warm,
-		ProxyPort: *proxyPort,
+		ProxyPort: *proxyPort, DisableLandlock: *disableLandlock,
+		AllowDegradedMounts: *allowDegradedMounts, NetworkCIDR: *networkCIDR,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "airlock-worker: manager: %v\n", err)
@@ -107,9 +129,11 @@ func main() {
 	server := worker.NewServer(mgr, worker.ServerConfig{ID: *workerID, Endpoint: ep, Version: *version, Logger: logger})
 	agent := worker.NewAgent(mgr, server, worker.AgentConfig{
 		CPURL: cp, WorkerID: *workerID, Endpoint: ep, Version: *version, BootstrapToken: tok,
-		HeartbeatInterval: time.Duration(*hbMS) * time.Millisecond,
-		ReconcileInterval: time.Duration(*recMS) * time.Millisecond,
-		CPUMilli:          *cpuMilli, MemoryBytes: *memBytes, MaxSandboxes: *maxSbx,
+		StateDir:             *stateDir,
+		EnrollmentSecretFile: *enrollmentFile,
+		HeartbeatInterval:    time.Duration(*hbMS) * time.Millisecond,
+		ReconcileInterval:    time.Duration(*recMS) * time.Millisecond,
+		CPUMilli:             *cpuMilli, MemoryBytes: *memBytes, MaxSandboxes: *maxSbx,
 		Logger: logger,
 	})
 

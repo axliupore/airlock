@@ -150,6 +150,9 @@ func TestRedteam_42_ProxyConnectTunnelAndPortPolicy(t *testing.T) {
 			SandboxID: "sb_connect", TenantID: "t1",
 			AllowHosts:   []string{"allowed.test", "169.254.169.254"},
 			AllowedPorts: []int{443},
+			// This test tunnels a plaintext banner; real deployments require
+			// a TLS ClientHello whose SNI matches the CONNECT host.
+			AllowPlaintextConnect: true,
 		}},
 		LookupIP: func(ctx context.Context, host string) ([]net.IP, error) {
 			return []net.IP{net.ParseIP("93.184.216.34")}, nil
@@ -323,7 +326,8 @@ print(json.dumps(out))
 		t.Errorf("no interfaces in /proc/net/dev")
 	}
 	for _, iface := range probe.Ifaces {
-		if iface != "lo" && !strings.HasPrefix(iface, "sb-") {
+		// Per-worker veth peer names are "sb<4hex>-<6hex>" (or legacy "sb-").
+		if iface != "lo" && !strings.HasPrefix(iface, "sb") {
 			t.Errorf("unexpected network interface visible in sandbox: %q", iface)
 		}
 	}

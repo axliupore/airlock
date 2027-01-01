@@ -47,6 +47,7 @@ type nativeSandbox struct {
 	hostUID, hostGID         uint32
 	volume                   *diskquota.Volume
 	preMounted               bool
+	staleSessions            []*cgroup.Session // old warm-pool cgroups pinned by our cgroupns; removed after destroy
 	netAttach                *netns.Attachment
 	proxyURL                 string
 	session                  *cgroup.Session
@@ -55,7 +56,8 @@ type nativeSandbox struct {
 	stderr                   *limitedBuffer
 	initDone                 chan struct{}
 	waitStarted              bool
-	warm                     bool // pre-warmed container waiting for claim/go
+	warm                     bool   // pre-warmed container waiting for claim/go
+	warmID                   string // original sb-warm-* id before claim
 	coldStart                time.Duration
 
 	mu             sync.Mutex
@@ -264,7 +266,7 @@ func (sb *nativeSandbox) execWithID(ctx context.Context, spec runtime.ExecSpec, 
 	if len(spec.Argv) == 0 {
 		return nil, errors.New("worker: exec argv is empty")
 	}
-	if !validWorkerExecID(execID) {
+	if !initproto.ValidExecID(execID) {
 		return nil, fmt.Errorf("worker: invalid exec id %q", execID)
 	}
 	cwd := spec.Cwd
@@ -609,20 +611,6 @@ func (sb *nativeSandbox) detachNetwork(ctx context.Context) error {
 	return sb.mgr.net.Detach(ctx, sb.id)
 }
 
-func validWorkerExecID(id string) bool {
-	if len(id) == 0 || len(id) > 32 {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
 // nopWriteCloser lets PTY master writes go through Exec.Stdin without closing
 // the master (and therefore the output stream) on stdin Close.
 type nopWriteCloser struct{ f *os.File }
@@ -694,6 +682,7 @@ func (sb *nativeSandbox) destroy(ctx context.Context) error {
 		cancel()
 		sb.session = nil
 	}
+	sb.cleanupStaleSessions()
 
 	// Detach veth / IPAM / nftables guard for proxy-mode sandboxes.
 	ndctx, ndcancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -726,7 +715,12 @@ func (sb *nativeSandbox) destroy(ctx context.Context) error {
 		sb.uidSlot = -1
 	}
 	sb.mgr.mu.Lock()
-	delete(sb.mgr.sandboxes, sb.id)
+	// Only remove the map entry if it still points at this instance; a
+	// stale/duplicate sandbox must never evict a newer sandbox with the same
+	// id.
+	if cur := sb.mgr.sandboxes[sb.id]; cur == sb {
+		delete(sb.mgr.sandboxes, sb.id)
+	}
 	sb.mgr.mu.Unlock()
 
 	if len(errs) > 0 {
@@ -736,6 +730,33 @@ func (sb *nativeSandbox) destroy(ctx context.Context) error {
 		return errors.Join(errs...)
 	}
 	return nil
+}
+
+// cleanupStaleSessions removes warm-pool cgroups whose cgroup namespace is no
+// longer pinned by a live init. They become removable only after the claimed
+// sandbox (and its cgroupns) has exited.
+func (sb *nativeSandbox) cleanupStaleSessions() {
+	sb.mu.Lock()
+	stale := sb.staleSessions
+	sb.staleSessions = nil
+	sb.mu.Unlock()
+	var keep []*cgroup.Session
+	for _, old := range stale {
+		if old == nil {
+			continue
+		}
+		if err := old.RemoveEmpty(); err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("worker: sandbox=%s stale cgroup %s: %v", sb.id, old.Path, err)
+				keep = append(keep, old)
+			}
+		}
+	}
+	if len(keep) > 0 {
+		sb.mu.Lock()
+		sb.staleSessions = append(sb.staleSessions, keep...)
+		sb.mu.Unlock()
+	}
 }
 
 func waitChan(ch <-chan struct{}, d time.Duration) bool {

@@ -1,9 +1,10 @@
-# Airlock redteam suite (45 cases)
+# Airlock redteam suite (47 cases)
 
 `go test ./redteam/... -tags=integration -v` (or `./scripts/ci-vm.sh` /
 privileged Docker) runs one test per DESIGN 6.8 row (`TestRedteam_01` …
 `TestRedteam_27`) plus an extended suite (`TestRedteam_28` …
-`TestRedteam_45`). Privileged tests explicitly `t.Skip` with a reason when
+`TestRedteam_45`), plus hardening cases 46-47 added in the follow-up hardening
+pass. Privileged tests explicitly `t.Skip` with a reason when
 the kernel/container lacks a capability (never a silent pass).
 
 ## Result table
@@ -19,7 +20,9 @@ Command:
 go test -tags integration -count=1 -timeout 400s -v ./redteam
 ```
 
-**Result: 45/45 PASS (0 fail, 0 skipped)** in this environment.
+**Result: 47/47 PASS (0 fail, 0 skipped)** in this environment, including the
+hardening cases 46-47 added by the follow-up hardening pass (re-run 2026-12-30
+on Linux 7.3.7-orbstack aarch64).
 
 | # | Test | Expected | Result |
 |---:|---|---|---|
@@ -77,9 +80,16 @@ filesystem, network and guardrail bypass attempts.
 | 44 | `TestRedteam_44_GuardrailBypassMatrix` | 27 prompt-injection/obfuscation/substitution/interpreter one-liner cases produce the intended allow/approval/hard-deny action | PASS |
 | 45 | `TestRedteam_45_SnapshotExtractionTraversalAndLinks` | malicious snapshot tar with `../`, absolute names, symlink-write or host hardlinks cannot escape/leak; setuid bits stripped | PASS |
 
+### Hardening additions (46–47, added by the follow-up hardening pass)
+
+| # | Test | Expected | Result |
+|---:|---|---|---|
+| 46 | `TestRedteam_46_InitNotDumpable` | `__init` has `PR_SET_DUMPABLE=0`; a sandbox process cannot open/write `/proc/1/mem` | PASS |
+| 47 | `TestRedteam_47_FileAPIWriteConfinement` | file API writes reject symlink targets, special files and paths outside the configured writable trees | PASS |
+
 ## Notes and residual risks
 
-- The suite is **self-testing, not a proof**. A pass means these 45 concrete
+- The suite is **self-testing, not a proof**. A pass means these concrete
   attempts failed against the current native runtime in this kernel/container.
 - Case 19 intentionally shows that an allowlisted domain can still exfiltrate
   data; metering/audit make it observable but the policy does not prevent it
@@ -89,7 +99,7 @@ filesystem, network and guardrail bypass attempts.
   E2E tests); the redteam row here kills sandbox init. Both are run by
   `tools/chaos/run.sh` and CI.
 - Extended cases 28–45 were added after the v0.1.0 import; the original 27
-  DESIGN rows remain unchanged.
+  DESIGN rows remain unchanged. Cases 46–47 were added by the hardening pass.
 - Snapshot/fork shares the extracted read-only layer cache with a shared
   snapshot UID mapped into each sandbox user namespace; filesystem snapshots
   do not save process memory (see ADR 0003).

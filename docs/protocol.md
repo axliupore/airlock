@@ -11,8 +11,8 @@ the implementation and DESIGN text differ, the difference is called out in
 - Base URL: `http://127.0.0.1:8080` for local dev (airlockd refuses plaintext
   non-loopback binds unless `--tls-cert`/`--tls-key` are provided).
 - Auth: `Authorization: Bearer <api_key>` for `/v1/*`. API keys are stored
-  hashed (sha256) with scopes: `sandbox:rw`, `approval:write`, `audit:read`,
-  `admin` (admin implies all).
+  hashed (sha256) with scopes: `sandbox:rw`, `policy:write`, `approval:write`,
+  `audit:read`, `admin` (admin implies all).
 - Every response includes `X-Request-Id` (echoed if supplied) and JSON error
   bodies `{code, message, request_id, details?}` using stable snake_case codes.
 - JSON is UTF-8; unknown body fields are ignored except guardrail policy YAML
@@ -25,7 +25,7 @@ the implementation and DESIGN text differ, the difference is called out in
 | Method + path | Scope | Body / query | Response |
 |---|---|---|---|
 | `GET /healthz` | none | — | `{status:"ok", request_id}` |
-| `GET /metrics` | none (bind loopback/private) | — | Prometheus text format |
+| `GET /metrics` | `admin` (public only with `--metrics-public`) | — | Prometheus text format |
 | `GET /v1/templates` | `sandbox:rw` | — | template rows (`name, version, manifest`) |
 | `POST /v1/sandboxes` | `sandbox:rw` | `{template, ttl_seconds?, resources?, network?, env?, workdir?, tier?}` | `201 {id, state:"ready", exec_url, sandbox_token, expires_at, worker_id, template}` |
 | `GET /v1/sandboxes` | `sandbox:rw` | `?state=&template=&limit=&cursor=` | `{sandboxes:[SandboxDetail], next_cursor?}` |
@@ -40,7 +40,7 @@ the implementation and DESIGN text differ, the difference is called out in
 | `DELETE /v1/snapshots/{id}` | `sandbox:rw` | `?force=true` | `Snapshot` (`deleting` or `deleted`) |
 | `POST /v1/snapshots/{id}/fork` | `sandbox:rw` | `{count}` (1..10) | `201 [SandboxResponse...]` |
 | `GET /v1/policies` | `sandbox:rw` | — | `{policy, digest, tenant_id}` |
-| `PUT /v1/policies` | `sandbox:rw` (admin for `?global=true`) | YAML/JSON policy | `{policy, digest, global}` |
+| `PUT /v1/policies` | `policy:write` (admin for `?global=true`) | YAML/JSON policy | `{policy, digest, global}` |
 | `GET /v1/approvals` | `approval:write` | `?status=pending\|approved\|denied\|consumed\|expired&limit=` | `{approvals:[Approval]}` |
 | `POST /v1/approvals/{id}/decide` | `approval:write` | `{approve: bool, note?}` | `Approval`; `403 self_approval_forbidden` when distinct approver required and actor == requester; `409 approval_expired` / `approval_not_pending` |
 | `GET /v1/audit` | `audit:read` | `?since_id=&sandbox_id=&kind=&limit=` | `{events:[AuditEvent], next_since_id}` |
@@ -156,10 +156,15 @@ by workers using the CP public key received at registration/heartbeat.
 All internal endpoints require `Authorization: Bearer <internal|worker token>`
 and are never exposed publicly. Unknown JSON fields/oversized bodies are
 rejected; limits: 1–4 MiB JSON, 16 MiB file API, snapshot archive stream.
+The per-worker enrollment secret required to re-register an existing worker
+id is stored in `--enrollment-secret-file` (default:
+`<state-dir>/worker-enrollment.secret`). It must be on persistent storage
+across restarts; if the secret is lost, remove the worker row on the control
+plane to allow a fresh first registration with the bootstrap token.
 
 | Endpoint | Direction | Semantics |
 |---|---|---|
-| `POST /internal/workers/register` | worker -> CP | Bootstrap token; returns worker token + CP public key; capacity/warm metadata |
+| `POST /internal/workers/register` | worker -> CP | Bootstrap token; first registration returns worker token + CP public key + a one-time `enrollment_secret`; re-registering an existing worker id requires that secret (stored 0600 under the worker state dir). Endpoint must be http(s) URL with host and no path/query/userinfo. |
 | `POST /internal/workers/{id}/heartbeat` | worker -> CP | Renews leases in one batched UPDATE ... RETURNING; returns `renewed_sandbox_ids`; absent local ids are fenced/destroyed locally |
 | `POST /internal/workers/{id}/reconcile` | worker -> CP | Worker reports local sandboxes with epochs, failures, and `cached_layers`; CP returns `desired`, `delete`, `create`, `delete_layers` |
 | `POST /internal/review` | worker -> CP | Guardrail review (see §3.1); persists decision/audit/metrics and approval state |

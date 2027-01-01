@@ -343,15 +343,6 @@ func argInt(req mcp.CallToolRequest, key string) (int64, bool) {
 	return 0, false
 }
 
-func argBool(req mcp.CallToolRequest, key string) bool {
-	v, ok := req.Params.Arguments[key]
-	if !ok || v == nil {
-		return false
-	}
-	b, _ := v.(bool)
-	return b
-}
-
 func argStringMap(req mcp.CallToolRequest, key string) map[string]string {
 	v, ok := req.Params.Arguments[key]
 	if !ok || v == nil {

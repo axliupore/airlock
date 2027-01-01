@@ -114,7 +114,11 @@ func TestEgressInternalBridgePolicyAuditAndOwnership(t *testing.T) {
 	}
 
 	// The CP metrics registry must expose the egress bridge counters.
-	status, _, body = doReq(t, http.MethodGet, env.api.URL+"/metrics", nil)
+	adminKey, _, err := env.st.CreateAPIKey(ctx, env.tenant, []string{"admin"})
+	if err != nil {
+		t.Fatalf("create admin key: %v", err)
+	}
+	status, _, body = doReq(t, http.MethodGet, env.api.URL+"/metrics", nil, authKey(adminKey))
 	if status != http.StatusOK {
 		t.Fatalf("metrics status=%d", status)
 	}

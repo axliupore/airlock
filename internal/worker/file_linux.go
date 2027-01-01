@@ -54,7 +54,7 @@ func normalizeSandboxRelPath(p string) (string, error) {
 	return strings.Join(out, "/"), nil
 }
 
-func (sb *nativeSandbox) fileOpen(ctx context.Context, rawPath string, flags uint64, mode uint32, dataFd int) (int, error) {
+func (sb *nativeSandbox) fileOpen(ctx context.Context, rawPath string, flags uint64, mode uint32, dataFd int, atomic bool) (int, error) {
 	rel, err := normalizeSandboxRelPath(rawPath)
 	if err != nil {
 		return -1, err
@@ -79,7 +79,7 @@ func (sb *nativeSandbox) fileOpen(ctx context.Context, rawPath string, flags uin
 		delete(sb.pendingFiles, reqID)
 		sb.mu.Unlock()
 	}
-	req := initproto.FileOpenReq{ReqID: reqID, Path: rel, Flags: flags, Mode: mode}
+	req := initproto.FileOpenReq{ReqID: reqID, Path: rel, Flags: flags, Mode: mode, Atomic: atomic}
 	var sendErr error
 	if dataFd >= 0 {
 		sendErr = sb.conn.Send(initproto.MsgFileOpenReq, req, dataFd)
@@ -95,6 +95,13 @@ func (sb *nativeSandbox) fileOpen(ctx context.Context, rawPath string, flags uin
 	case resp = <-ch:
 	case <-ctx.Done():
 		remove()
+		// A response may have raced with cancellation; if it already carries
+		// descriptors, close them instead of leaking them.
+		select {
+		case late := <-ch:
+			initproto.CloseFDs(late.fds)
+		default:
+		}
 		return -1, ctx.Err()
 	}
 	remove()
@@ -130,9 +137,10 @@ func newFileReqID() (string, error) {
 	return "f_" + hex.EncodeToString(b[:]), nil
 }
 
-// WriteFile writes r to path inside the sandbox atomically from the caller's
-// perspective (the target is opened O_TRUNC and filled from a memfd via the
-// init copy_file_range/read-write path). Maximum size is Config.MaxFileBytes.
+// WriteFile writes r to path inside the sandbox atomically: init writes the
+// data to a temp file in the target directory and renames it over the target,
+// so readers never observe a truncated/partial file. Maximum size is
+// Config.MaxFileBytes.
 func (sb *nativeSandbox) WriteFile(ctx context.Context, p string, r io.Reader, mode fs.FileMode) error {
 	limit := sb.mgr.cfg.MaxFileBytes
 	if _, err := normalizeSandboxRelPath(p); err != nil {
@@ -160,7 +168,7 @@ func (sb *nativeSandbox) WriteFile(ctx context.Context, p string, r io.Reader, m
 	if perm == 0 {
 		perm = 0o644
 	}
-	fd, err := sb.fileOpen(ctx, p, uint64(unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC), perm, memfd)
+	fd, err := sb.fileOpen(ctx, p, uint64(unix.O_WRONLY|unix.O_CREAT), perm, memfd, true)
 	_ = f.Close()
 	if err != nil {
 		return err
@@ -173,7 +181,7 @@ func (sb *nativeSandbox) WriteFile(ctx context.Context, p string, r io.Reader, m
 // than Config.MaxFileBytes are rejected with errFileTooLarge.
 func (sb *nativeSandbox) ReadFile(ctx context.Context, p string, w io.Writer) (int64, error) {
 	limit := sb.mgr.cfg.MaxFileBytes
-	fd, err := sb.fileOpen(ctx, p, uint64(unix.O_RDONLY), 0, -1)
+	fd, err := sb.fileOpen(ctx, p, uint64(unix.O_RDONLY), 0, -1, false)
 	if err != nil {
 		return 0, err
 	}
@@ -194,7 +202,7 @@ func (sb *nativeSandbox) ReadFile(ctx context.Context, p string, w io.Writer) (i
 
 // List returns directory entries for path inside the sandbox.
 func (sb *nativeSandbox) List(ctx context.Context, p string) ([]runtime.FileInfo, error) {
-	fd, err := sb.fileOpen(ctx, p, uint64(unix.O_RDONLY|unix.O_DIRECTORY), 0, -1)
+	fd, err := sb.fileOpen(ctx, p, uint64(unix.O_RDONLY|unix.O_DIRECTORY), 0, -1, false)
 	if err != nil {
 		return nil, err
 	}

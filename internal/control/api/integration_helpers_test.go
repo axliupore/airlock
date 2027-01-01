@@ -147,14 +147,15 @@ func seedTemplate(t *testing.T, st *store.Store, name string) {
 }
 
 type fakeWorker struct {
-	srv     *httptest.Server
-	mu      sync.Mutex
-	creates []execsvc.WorkerCreateRequest
-	deletes []deleteCall
-	delay   time.Duration
-	fail    bool
-	gate    chan struct{}
-	started chan struct{}
+	srv        *httptest.Server
+	mu         sync.Mutex
+	creates    []execsvc.WorkerCreateRequest
+	deletes    []deleteCall
+	delay      time.Duration
+	fail       bool
+	deleteFail bool
+	gate       chan struct{}
+	started    chan struct{}
 
 	snapshotBody  []byte
 	putLayers     []string
@@ -213,7 +214,13 @@ func newFakeWorker(t *testing.T) *fakeWorker {
 		_, _ = fmt.Sscanf(r.URL.Query().Get("epoch"), "%d", &epoch)
 		fw.mu.Lock()
 		fw.deletes = append(fw.deletes, deleteCall{ID: r.PathValue("id"), Epoch: epoch})
+		fail := fw.deleteFail
 		fw.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":"delete_failed","message":"simulated worker delete failure"}`))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"` + r.PathValue("id") + `","state":"stopped"}`))
 	})
@@ -336,7 +343,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	env := &testEnv{st: st, signer: signer, svc: svc, api: ts, fake: fw, metrics: metrics, bootstrap: "bootstrap-secret", tenant: "t1"}
-	env.apiKey = seedTenantKey(t, st, "t1", []string{"sandbox:rw", "approval:write", "audit:read"})
+	env.apiKey = seedTenantKey(t, st, "t1", []string{"sandbox:rw", "approval:write", "audit:read", "policy:write"})
 	seedTemplate(t, st, "python")
 	// register + heartbeat fake worker
 	env.workerID = "w1"

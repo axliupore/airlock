@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -96,9 +97,16 @@ type CreateSandboxOptions struct {
 	Tier       string            `json:"tier,omitempty"`
 	Resources  map[string]any    `json:"resources,omitempty"`
 	Network    map[string]any    `json:"network,omitempty"`
+	// IdempotencyKey, when set, is sent as the Idempotency-Key header so a
+	// retried create is deduplicated by the control plane (24h window).
+	IdempotencyKey string `json:"-"`
 }
 
 func (c *Client) do(ctx context.Context, method, path, contentType string, body []byte, out any) error {
+	return c.doWithHeaders(ctx, method, path, contentType, body, nil, out)
+}
+
+func (c *Client) doWithHeaders(ctx context.Context, method, path, contentType string, body []byte, headers map[string]string, out any) error {
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
@@ -112,6 +120,11 @@ func (c *Client) do(ctx context.Context, method, path, contentType string, body 
 	}
 	if c.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	for k, v := range headers {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
 	}
 	hc := c.HTTP
 	if hc == nil {
@@ -154,7 +167,11 @@ func parseAPIError(status int, raw []byte) error {
 func (c *Client) CreateSandbox(ctx context.Context, opts CreateSandboxOptions) (Sandbox, error) {
 	b, _ := json.Marshal(opts)
 	var sb Sandbox
-	if err := c.do(ctx, http.MethodPost, "/v1/sandboxes", "application/json", b, &sb); err != nil {
+	var headers map[string]string
+	if opts.IdempotencyKey != "" {
+		headers = map[string]string{"Idempotency-Key": opts.IdempotencyKey}
+	}
+	if err := c.doWithHeaders(ctx, http.MethodPost, "/v1/sandboxes", "application/json", b, headers, &sb); err != nil {
 		return Sandbox{}, err
 	}
 	return sb, nil
@@ -523,11 +540,24 @@ func (c *Client) ListAudit(ctx context.Context, sandboxID, kind string) ([]Audit
 		q.Set("kind", kind)
 	}
 	q.Set("limit", "500")
-	var out struct {
-		Events []AuditEvent `json:"events"`
+	var all []AuditEvent
+	var sinceID int64
+	for {
+		if sinceID > 0 {
+			q.Set("since_id", strconv.FormatInt(sinceID, 10))
+		}
+		var out struct {
+			Events      []AuditEvent `json:"events"`
+			NextSinceID int64        `json:"next_since_id"`
+		}
+		if err := c.do(ctx, http.MethodGet, "/v1/audit?"+q.Encode(), "", nil, &out); err != nil {
+			return nil, err
+		}
+		all = append(all, out.Events...)
+		if len(out.Events) < 500 || out.NextSinceID <= sinceID {
+			break
+		}
+		sinceID = out.NextSinceID
 	}
-	if err := c.do(ctx, http.MethodGet, "/v1/audit?"+q.Encode(), "", nil, &out); err != nil {
-		return nil, err
-	}
-	return out.Events, nil
+	return all, nil
 }

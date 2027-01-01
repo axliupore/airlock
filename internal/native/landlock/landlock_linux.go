@@ -12,6 +12,9 @@ import (
 
 // writeRights is the set of filesystem rights restricted by our policy.
 // Reads and executes are deliberately not handled so they stay unrestricted.
+// REFER is handled so cross-directory link/rename cannot be used to move a
+// read-only file into a writable subtree (no rule grants REFER, so it stays
+// denied). TRUNCATE is handled to close open(O_TRUNC)/ftruncate bypasses.
 const writeRights = llsyscall.AccessFSWriteFile |
 	llsyscall.AccessFSRemoveDir |
 	llsyscall.AccessFSRemoveFile |
@@ -22,7 +25,8 @@ const writeRights = llsyscall.AccessFSWriteFile |
 	llsyscall.AccessFSMakeFifo |
 	llsyscall.AccessFSMakeBlock |
 	llsyscall.AccessFSMakeSym |
-	llsyscall.AccessFSTruncate
+	llsyscall.AccessFSTruncate |
+	llsyscall.AccessFSRefer
 
 // ProbeABI returns the kernel's Landlock ABI version.
 func ProbeABI() (int, error) {
@@ -36,11 +40,11 @@ func Apply(p Policy) error {
 		return nil
 	}
 	abi, err := ProbeABI()
-	if err != nil || abi < 1 {
+	if err != nil || abi < RequiredABI {
 		if err == nil {
 			err = fmt.Errorf("abi=%d", abi)
 		}
-		return fmt.Errorf("%w: %v", ErrUnsupported, err)
+		return fmt.Errorf("%w: Landlock ABI >= %d required (got %d: %v)", ErrUnsupported, RequiredABI, abi, err)
 	}
 	cfg, err := landlock.NewConfig(landlock.AccessFSSet(writeRights))
 	if err != nil {
@@ -53,7 +57,9 @@ func Apply(p Policy) error {
 	if len(p.WritableFiles) > 0 {
 		rules = append(rules, landlock.RWFiles(p.WritableFiles...).IgnoreIfMissing())
 	}
-	if err := cfg.BestEffort().RestrictPaths(rules...); err != nil {
+	// No BestEffort: silently dropping unsupported rights would weaken the
+	// boundary. Fail closed instead.
+	if err := cfg.RestrictPaths(rules...); err != nil {
 		return fmt.Errorf("landlock restrict: %w", err)
 	}
 	return nil
