@@ -113,5 +113,9 @@ func (s *Service) destroySandbox(ctx context.Context, tenantID, id string, force
 	if err := ftx.Commit(ctx); err != nil {
 		return DeleteSandboxResponse{}, err
 	}
+	// Tear down any sandbox port forwardings (worker listeners + rows).
+	if s.WorkerClient != nil {
+		go s.DeleteSandboxPorts(context.Background(), sbTenant, id)
+	}
 	return DeleteSandboxResponse{ID: id, State: "stopped", ExitReason: finalReason}, nil
 }

@@ -5,8 +5,73 @@ All notable changes to Airlock are documented here. Format follows
 
 ## [Unreleased]
 
+### Security / hardening (follow-up review fixes)
+
+- Native runtime: `__init` and pre-gate `__shim` set `PR_SET_DUMPABLE(0)`
+  (no `/proc/1/mem` hijack); Landlock is fail-closed, handles
+  REFER/TRUNCATE, requires ABI >= 3 (Linux 6.2+) with explicit
+  `--disable-landlock` dev opt-out; file API writes refuse symlinks and are
+  confined to the configured writable trees; root overlay mounts
+  `nosuid,nodev`; failed read-only/mask remounts fail create unless
+  `--allow-degraded-mounts` (read-only enforcement prefers `mount_setattr(2)`
+  with a legacy remount fallback so it works inside clone-created user
+  namespaces); ambient capabilities cleared; seccomp rejects
+  unknown syscall names and forces `clone3` ENOSYS whenever the namespace
+  argument filter is on.
+- Snapshots: state/layer directories 0700 (root-only), setuid/setgid
+  stripped, chmod errors propagated, SHA-256 verified downloads, tar members
+  validated before extraction with size/count caps. File modes inside the
+  read-only lower layer are still widened (documented reason: shared-UID forks
+  without DAC capabilities over host-owned inodes); that widening is now
+  confined to the root-only layer directory.
+- Multi-worker: per-worker nft table name and veth prefixes, per-worker IPAM
+  CIDR, Detach/GC only touch owned objects; warm-pool claim window protected
+  from GC and destroy no longer removes another sandbox's map entry.
+- Egress: hard per-sandbox/day byte budget shared atomically across HTTP and
+  concurrent CONNECT streams (rolls over daily), CONNECT requires TLS SNI
+  equal to the target host (non-TLS rejected unless explicitly enabled),
+  idle timeout refreshed on activity, missing IPv6 transition prefixes
+  blocked, IDNA/IPv6 host normalisation.
+- Guardrails: static hard-deny unwraps common wrappers and interpreter inline
+  code; default `deny-rm-root` is token-aware (no substring false positives);
+  approvals bind full referenced script content and are re-verified before
+  exec (oversized/unreadable scripts fail closed); sandbox tokens without a
+  subject are rejected (four-eyes); LLM cache key is deterministic and
+  bounded, policy timeout/model wired, per-tenant rate limit; eval report
+  relabels the prompt-injection category metric honestly.
+- Control plane: TLS required on wildcard binds; `policy:write` scope for
+  tenant policy/egress allowlist writes; per-worker enrollment secret for
+  re-registration, validated worker endpoints and no redirect following;
+  `stopping` sandboxes retried/finalized by reaper; worker callbacks verify
+  sandbox ownership; quota no longer double-counts in-flight creates;
+  idempotent replay re-mints tokens; per-digest advisory lock for blob GC;
+  compensation uses non-cancelled context; idempotency claim fencing;
+  token iat/nbf checks; 5xx errors no longer echo internals; `/metrics`
+  admin-only by default (`--metrics-public` opt-in); SDK audit pagination and
+  CreateSandbox idempotency-key option.
+- CI: required Postgres control-plane integration job and required
+  privileged Docker native/worker/redteam integration job.
+
 ### Added
 
+- Session recording: every WS exec is recorded best-effort as an asciinema v2
+  cast under the worker state dir (`recordings/<sandbox>/<exec>.cast`, capped
+  at 32 MiB by default, `MaxRecordingBytes` / negative to disable). Worker
+  endpoints `GET /v1/sandboxes/{id}/recordings[/{execID}]`, control-plane
+  proxies `GET /v1/sandboxes/{id}/recordings[/{execID}]`, CLI
+  `airlock recordings ls|get` and `airlock logs <sandbox>` (replays the
+  latest recording's output events).
+- CLI `airlock attach <sandbox>`: interactive TTY session over the existing
+  exec WebSocket (raw terminal, resize forwarding, Ctrl-] detach, exit code
+  propagation). `airlock ports open|ls|close` for port forwarding.
+- S3-compatible BlobStore backend (`--blob-backend s3`): hand-rolled SigV4
+  signer (no new dependencies), path-style (MinIO) and virtual-host
+  addressing, optional key prefix, sha256 verification on content-addressed
+  reads. Local backend remains the default.
+- Sandbox port forwarding: `POST/GET/DELETE /v1/sandboxes/{id}/ports` binds
+  127.0.0.1:<ephemeral> on the worker and forwards into the sandbox (proxy
+  mode), bounded by `MaxPortsPerSandbox` (default 8), recorded in
+  `sandbox_ports` (migration 004), audited, and torn down on sandbox destroy.
 - Red team suite expanded from 27 to 45 cases: 40-syscall seccomp matrix,
   clone/unshare/setns namespace-flag matrix, socket domain/type filter matrix,
   Landlock operation matrix, `/proc` masking and `/proc/sys` read-only checks,

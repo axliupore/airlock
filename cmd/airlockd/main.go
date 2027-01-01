@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,11 +42,25 @@ func isLoopbackAddr(addr string) bool {
 	if err != nil {
 		return false
 	}
-	if host == "" || host == "localhost" {
+	if host == "localhost" {
 		return true
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// isWildcardAddr reports whether addr binds every interface. Wildcard binds
+// must never be treated as loopback (an empty host means "all interfaces").
+func isWildcardAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsUnspecified()
 }
 
 func main() {
@@ -56,10 +71,19 @@ func main() {
 		jwtKeyPath   = flag.String("jwt-key", "", "Ed25519 private key PEM path (env AIRLOCK_JWT_KEY_PATH; empty = generate per boot in state dir)")
 		stateDir     = flag.String("state-dir", "", "state directory for generated jwt key (default /var/lib/airlock)")
 		blobDir      = flag.String("blob-dir", "", "local blob store directory (env AIRLOCK_BLOB_DIR, default /var/lib/airlock/blobs)")
+		blobBackend  = flag.String("blob-backend", "", "blob backend: local (default) or s3 (env AIRLOCK_BLOB_BACKEND)")
+		s3Endpoint   = flag.String("s3-endpoint", "", "S3 endpoint, e.g. http://127.0.0.1:9000 (env AIRLOCK_S3_ENDPOINT)")
+		s3Bucket     = flag.String("s3-bucket", "", "S3 bucket (env AIRLOCK_S3_BUCKET)")
+		s3Region     = flag.String("s3-region", "", "S3 region (env AIRLOCK_S3_REGION, default us-east-1)")
+		s3AccessKey  = flag.String("s3-access-key-id", "", "S3 access key id (env AIRLOCK_S3_ACCESS_KEY_ID)")
+		s3SecretKey  = flag.String("s3-secret-access-key", "", "S3 secret access key (env AIRLOCK_S3_SECRET_ACCESS_KEY)")
+		s3Prefix     = flag.String("s3-prefix", "", "object key prefix (env AIRLOCK_S3_PREFIX)")
+		s3Vhost      = flag.Bool("s3-virtual-host", false, "use virtual-host bucket addressing instead of path style")
 		tlsCert      = flag.String("tls-cert", "", "TLS certificate path")
 		tlsKey       = flag.String("tls-key", "", "TLS private key path")
 		migrate      = flag.Bool("migrate", true, "apply embedded migrations on startup")
 		reconcileSec = flag.Int("reconcile-interval", 5, "reconcile loop interval seconds")
+		metricsPub   = flag.Bool("metrics-public", false, "expose GET /metrics without authentication (not recommended outside a private scrape network)")
 	)
 	flag.Parse()
 	dsn := envOr(*dbURL, "AIRLOCK_DATABASE_URL", "")
@@ -72,7 +96,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "airlockd: --worker-token or AIRLOCK_WORKER_TOKEN is required")
 		os.Exit(2)
 	}
-	if isLoopbackAddr(*listenAddr) == false && (*tlsCert == "" || *tlsKey == "") {
+	if (!isLoopbackAddr(*listenAddr) || isWildcardAddr(*listenAddr)) && (*tlsCert == "" || *tlsKey == "") {
 		fmt.Fprintln(os.Stderr, "airlockd: refusing plaintext HTTP on non-loopback address; provide --tls-cert and --tls-key or bind 127.0.0.1")
 		os.Exit(2)
 	}
@@ -100,20 +124,43 @@ func main() {
 	keyPath := envOr(*jwtKeyPath, "AIRLOCK_JWT_KEY_PATH", "")
 	if keyPath == "" {
 		sd := envOr(*stateDir, "AIRLOCK_STATE_DIR", "/var/lib/airlock")
-		if err := os.MkdirAll(sd, 0o755); err == nil {
-			keyPath = sd + "/jwt-ed25519.pem"
+		if err := os.MkdirAll(sd, 0o700); err != nil {
+			fmt.Fprintf(os.Stderr, "airlockd: state dir %s: %v\n", sd, err)
+			os.Exit(1)
 		}
+		keyPath = sd + "/jwt-ed25519.pem"
 	}
 	signer, err := token.LoadOrGenerateSigner(keyPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "airlockd: jwt key: %v\n", err)
 		os.Exit(1)
 	}
-	blobDirVal := envOr(*blobDir, "AIRLOCK_BLOB_DIR", "/var/lib/airlock/blobs")
-	blobStore, err := blob.NewLocal(blobDirVal)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "airlockd: blob store: %v\n", err)
-		os.Exit(1)
+	var blobStore blob.Store
+	switch strings.ToLower(envOr(*blobBackend, "AIRLOCK_BLOB_BACKEND", "local")) {
+	case "s3":
+		cfg := blob.S3Config{
+			Endpoint:        envOr(*s3Endpoint, "AIRLOCK_S3_ENDPOINT", ""),
+			Bucket:          envOr(*s3Bucket, "AIRLOCK_S3_BUCKET", ""),
+			Region:          envOr(*s3Region, "AIRLOCK_S3_REGION", ""),
+			AccessKeyID:     envOr(*s3AccessKey, "AIRLOCK_S3_ACCESS_KEY_ID", ""),
+			SecretAccessKey: envOr(*s3SecretKey, "AIRLOCK_S3_SECRET_ACCESS_KEY", ""),
+			UsePathStyle:    !*s3Vhost,
+			Prefix:          *s3Prefix,
+		}
+		s3Store, berr := blob.NewS3(cfg)
+		if berr != nil {
+			fmt.Fprintf(os.Stderr, "airlockd: blob store s3: %v\n", berr)
+			os.Exit(1)
+		}
+		blobStore = s3Store
+	default:
+		blobDirVal := envOr(*blobDir, "AIRLOCK_BLOB_DIR", "/var/lib/airlock/blobs")
+		local, berr := blob.NewLocal(blobDirVal)
+		if berr != nil {
+			fmt.Fprintf(os.Stderr, "airlockd: blob store: %v\n", berr)
+			os.Exit(1)
+		}
+		blobStore = local
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -133,7 +180,7 @@ func main() {
 			CacheEnabled: true, Metrics: metrics,
 		})
 	}
-	srv := api.NewServer(svc, api.Config{WorkerBootstrapToken: bootstrap, Logger: logger})
+	srv := api.NewServer(svc, api.Config{WorkerBootstrapToken: bootstrap, Logger: logger, MetricsPublic: *metricsPub})
 	httpServer := &http.Server{Addr: *listenAddr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
 	// CP reconcile loop: offline workers, creating timeout, expired leases,

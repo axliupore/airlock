@@ -65,6 +65,11 @@ func (s *Server) authorizeWS(r *http.Request, sandboxID string) (token.Claims, i
 	if claims.Tenant != sb.spec.Tenant {
 		return token.Claims{}, http.StatusForbidden, "forbidden", "token tenant does not match sandbox"
 	}
+	if strings.TrimSpace(claims.Subject) == "" {
+		// Approvals bind to the requester identity; a token without a subject
+		// would make the four-eye check trivially satisfiable.
+		return token.Claims{}, http.StatusForbidden, "token_missing_subject", "sandbox token must carry a requester subject"
+	}
 	return claims, 0, "", ""
 }
 
@@ -159,22 +164,28 @@ func (s *Server) handleWSExec(w http.ResponseWriter, r *http.Request) {
 	// requester identity (from the token subject), env digest, referenced
 	// file digests (for TOCTOU-safe approval hashing) and recent commands.
 	decisionID := ""
+	effCwd := first.Cwd
+	if effCwd == "" {
+		effCwd = sb.spec.Workdir
+	}
+	if effCwd == "" && sb.tmpl != nil {
+		effCwd = sb.tmpl.Workdir
+	}
+	if effCwd == "" {
+		effCwd = "/workspace"
+	}
+	var refs map[string]string
 	if ctrl := s.getControl(); ctrl != nil {
-		effCwd := first.Cwd
-		if effCwd == "" {
-			effCwd = sb.spec.Workdir
+		var refErr error
+		refs, refErr = computeReferencedDigests(r.Context(), sb, effCwd, first.Cmd)
+		if refErr != nil {
+			sendErrorFrame(execsvc.WSServerFrame{
+				Code:    "approval_binding_unavailable",
+				Message: "referenced files cannot be bound to a review: " + refErr.Error(),
+			})
+			return
 		}
-		if effCwd == "" && sb.tmpl != nil {
-			effCwd = sb.tmpl.Workdir
-		}
-		if effCwd == "" {
-			effCwd = "/workspace"
-		}
-		refs := computeReferencedDigests(r.Context(), sb, effCwd, first.Cmd)
 		requester := claims.Subject
-		if requester == "" {
-			requester = "sandbox:" + id
-		}
 		rctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		rev, rerr := ctrl.Review(rctx, execsvc.ReviewRequest{
 			TenantID: claims.Tenant, SandboxID: id, ExecID: execID,
@@ -208,6 +219,19 @@ func (s *Server) handleWSExec(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Re-verify the referenced script digests immediately before exec so a
+	// file swapped between review/approval and execution is rejected.
+	if len(refs) > 0 {
+		now, refErr := computeReferencedDigests(r.Context(), sb, effCwd, first.Cmd)
+		if refErr != nil {
+			sendErrorFrame(execsvc.WSServerFrame{Code: "approval_binding_unavailable", Message: refErr.Error()})
+			return
+		}
+		if !digestsEqual(refs, now) {
+			sendErrorFrame(execsvc.WSServerFrame{Code: "referenced_files_changed", Message: "referenced files changed after review; refusing to execute"})
+			return
+		}
+	}
 
 	spec := runtime.ExecSpec{
 		Argv: first.Cmd, Cwd: first.Cwd, Env: first.Env, TTY: first.TTY,
@@ -222,6 +246,19 @@ func (s *Server) handleWSExec(w http.ResponseWriter, r *http.Request) {
 		sendError("exec_failed", err.Error())
 		return
 	}
+	// Session recording (asciinema v2, best-effort): never affects the exec.
+	recMax := int64(DefaultRecMaxBytes)
+	stateDir := "/run/airlock"
+	if sb.mgr != nil {
+		if sb.mgr.cfg.MaxRecordingBytes != 0 {
+			recMax = sb.mgr.cfg.MaxRecordingBytes
+		}
+		if sb.mgr.cfg.StateDir != "" {
+			stateDir = sb.mgr.cfg.StateDir
+		}
+	}
+	rec := newExecRecorder(stateDir, id, execID, strings.Join(first.Cmd, " "), first.Rows, first.Cols, recMax)
+	defer rec.Close()
 	execCtx, cancelExec := context.WithCancel(context.Background())
 	defer cancelExec()
 
@@ -244,6 +281,7 @@ func (s *Server) handleWSExec(w http.ResponseWriter, r *http.Request) {
 			n, rerr := rd.Read(buf)
 			if n > 0 {
 				markFirstByte()
+				rec.Output(string(buf[:n]))
 				if err := send(execsvc.WSServerFrame{Type: typ, Data: string(buf[:n])}); err != nil {
 					return
 				}
@@ -267,6 +305,7 @@ func (s *Server) handleWSExec(w http.ResponseWriter, r *http.Request) {
 			switch f.Type {
 			case "stdin":
 				if f.Data != "" {
+					rec.Input(f.Data)
 					_, _ = io.WriteString(ex.Stdin(), f.Data)
 				}
 			case "resize":
@@ -320,9 +359,7 @@ func (s *Server) handleWSExec(w http.ResponseWriter, r *http.Request) {
 	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 }
 
-const maxReferencedFileBytes = 1 << 20
-
-var errReferencedTooLarge = errors.New("referenced file exceeds 1MiB digest limit")
+var errReferencedTooLarge = errors.New("referenced file exceeds digest limit")
 
 type cappedHashWriter struct {
 	h    hash.Hash
@@ -341,13 +378,31 @@ func (w *cappedHashWriter) Write(p []byte) (int, error) {
 }
 
 // computeReferencedDigests reads script files referenced by argv (resolved
-// relative to cwd) from inside the sandbox and returns sha256 content digests.
-// Files are capped at 1MiB; unreadable/oversized files get a sentinel digest so
-// changing them still invalidates approvals.
-func computeReferencedDigests(ctx context.Context, sb *nativeSandbox, cwd string, argv []string) map[string]string {
+// relative to cwd) from inside the sandbox and returns full sha256 content
+// digests. Hashing uses the sandbox file size limit (Config.MaxFileBytes) so
+// approval binding covers the entire script. Any unreadable or oversized file
+// is an error: the caller must fail closed rather than bind a sentinel.
+func computeReferencedDigests(ctx context.Context, sb *nativeSandbox, cwd string, argv []string) (map[string]string, error) {
+	limit := int64(0)
+	if sb.mgr != nil {
+		limit = sb.mgr.cfg.MaxFileBytes
+	}
+	if limit <= 0 {
+		limit = 16 << 20
+	}
+	read := func(rctx context.Context, p string, w io.Writer) (int64, error) {
+		return sb.ReadFile(rctx, p, w)
+	}
+	return computeReferencedDigestsWith(ctx, cwd, argv, limit, read)
+}
+
+// computeReferencedDigestsWith is the testable core of approval file binding.
+// Any read error or oversized file fails closed (returns an error) so an
+// approval can never be bound to a constant sentinel.
+func computeReferencedDigestsWith(ctx context.Context, cwd string, argv []string, limit int64, read func(context.Context, string, io.Writer) (int64, error)) (map[string]string, error) {
 	refs := static.ReferencedFiles(argv)
 	if len(refs) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make(map[string]string, len(refs))
 	for _, ref := range refs {
@@ -356,18 +411,29 @@ func computeReferencedDigests(ctx context.Context, sb *nativeSandbox, cwd string
 			key = path.Clean(path.Join(cwd, key))
 		}
 		h := sha256.New()
-		w := &cappedHashWriter{h: h, max: maxReferencedFileBytes}
-		rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, err := sb.ReadFile(rctx, key, w)
+		w := &cappedHashWriter{h: h, max: limit}
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err := read(rctx, key, w)
 		cancel()
-		switch {
-		case err == nil:
-			out[key] = hex.EncodeToString(h.Sum(nil))
-		case w.over || errors.Is(err, errFileTooLarge):
-			out[key] = "too_large"
-		default:
-			out[key] = "unavailable"
+		if w.over || errors.Is(err, errFileTooLarge) {
+			return nil, errors.New("referenced file too large: " + key)
+		}
+		if err != nil {
+			return nil, errors.New("referenced file unreadable: " + key + ": " + err.Error())
+		}
+		out[key] = hex.EncodeToString(h.Sum(nil))
+	}
+	return out, nil
+}
+
+func digestsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
 		}
 	}
-	return out
+	return true
 }

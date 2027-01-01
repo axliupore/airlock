@@ -5,6 +5,13 @@
 //	airlock [--url URL] [--api-key KEY] approvals ls [--status pending]
 //	airlock approvals approve <id> [--note "..."]
 //	airlock approvals deny <id> [--note "..."]
+//	airlock attach <sandbox> [--cmd SHELL]           # interactive TTY session
+//	airlock logs <sandbox> [--exec ID]               # replay latest exec output
+//	airlock recordings ls <sandbox>
+//	airlock recordings get <sandbox> <exec_id> [-o FILE]
+//	airlock ports open <sandbox> <port>              # expose a sandbox port (127.0.0.1)
+//	airlock ports ls <sandbox>
+//	airlock ports close <sandbox> <host_port>
 //
 // URL defaults to AIRLOCK_URL (http://127.0.0.1:8080) and API key defaults to
 // AIRLOCK_API_KEY. Approval commands require a key with approval:write scope.
@@ -44,43 +51,64 @@ type rawMessage struct {
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	code, err := run(os.Args[1:], os.Stdout, os.Stderr)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "airlock:", err)
-		os.Exit(1)
 	}
+	os.Exit(code)
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage: airlock [--url URL] [--api-key KEY] approvals ls [--status pending]")
-	fmt.Fprintln(w, "       airlock approvals approve <id> [--note TEXT]")
-	fmt.Fprintln(w, "       airlock approvals deny <id> [--note TEXT]")
+	fmt.Fprintln(w, "usage: airlock [--url URL] [--api-key KEY] <command>")
+	fmt.Fprintln(w, "  approvals ls|approve|deny   approval queue operations")
+	fmt.Fprintln(w, "  attach <sandbox>            interactive TTY session in a sandbox")
+	fmt.Fprintln(w, "  logs <sandbox>              replay the latest exec recording")
+	fmt.Fprintln(w, "  recordings ls|get           list/download exec recordings")
+	fmt.Fprintln(w, "  ports open|ls|close         sandbox port forwarding")
 }
 
-func run(args []string, stdout, stderr io.Writer) error {
+func run(args []string, stdout, stderr io.Writer) (int, error) {
 	fs := flag.NewFlagSet("airlock", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	baseURL := fs.String("url", envOr("AIRLOCK_URL", "http://127.0.0.1:8080"), "control plane base URL")
 	apiKey := fs.String("api-key", os.Getenv("AIRLOCK_API_KEY"), "API key (env AIRLOCK_API_KEY)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return 2, err
 	}
 	rest := fs.Args()
-	if len(rest) < 2 || rest[0] != "approvals" {
+	if len(rest) < 1 {
 		usage(stderr)
-		return fmt.Errorf("unknown command")
+		return 2, fmt.Errorf("missing command")
 	}
-	sub := rest[1]
-	subArgs := rest[2:]
-	switch sub {
-	case "ls", "list":
-		return cmdList(*baseURL, *apiKey, subArgs, stdout, stderr)
-	case "approve":
-		return cmdDecide(*baseURL, *apiKey, true, subArgs, stdout, stderr)
-	case "deny":
-		return cmdDecide(*baseURL, *apiKey, false, subArgs, stdout, stderr)
+	switch rest[0] {
+	case "approvals":
+		if len(rest) < 2 {
+			usage(stderr)
+			return 2, fmt.Errorf("missing approvals subcommand")
+		}
+		sub, subArgs := rest[1], rest[2:]
+		switch sub {
+		case "ls", "list":
+			return 0, cmdList(*baseURL, *apiKey, subArgs, stdout, stderr)
+		case "approve":
+			return 0, cmdDecide(*baseURL, *apiKey, true, subArgs, stdout, stderr)
+		case "deny":
+			return 0, cmdDecide(*baseURL, *apiKey, false, subArgs, stdout, stderr)
+		default:
+			usage(stderr)
+			return 2, fmt.Errorf("unknown approvals subcommand %q", sub)
+		}
+	case "recordings":
+		return 0, recordingsCmd(*baseURL, *apiKey, rest[1:], stdout, stderr)
+	case "logs":
+		return 0, logsCmd(*baseURL, *apiKey, rest[1:], stdout, stderr)
+	case "ports":
+		return portsCmd(*baseURL, *apiKey, rest[1:], stdout, stderr)
+	case "attach":
+		return attachCmd(*baseURL, *apiKey, rest[1:], stderr)
 	default:
 		usage(stderr)
-		return fmt.Errorf("unknown approvals subcommand %q", sub)
+		return 2, fmt.Errorf("unknown command %q", rest[0])
 	}
 }
 
@@ -89,6 +117,29 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// doRaw performs an authenticated HTTP request and returns the response for
+// streaming endpoints (recording downloads) without size limits.
+func doRaw(req *http.Request) (*http.Response, error) {
+	cli := &http.Client{Timeout: 120 * time.Second}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		var eb struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(raw, &eb) == nil && eb.Code != "" {
+			return nil, fmt.Errorf("HTTP %d %s: %s", resp.StatusCode, eb.Code, eb.Message)
+		}
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return resp, nil
 }
 
 func doJSON(method, endpoint, apiKey string, body any, out any) error {

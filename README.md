@@ -20,11 +20,11 @@
 
 Airlock 用 Go 从零实现了一个 Linux 沙箱运行时，并把 Agent 需要的控制面、网络出口、护栏审批和 MCP 接入串成完整链路。**沙箱运行时不需要 Docker daemon**——namespace、cgroup、seccomp、Landlock、nftables 直接落在内核原语上（Docker 仅用于 Postgres、模板构建和 macOS 下的特权 worker 容器）。
 
-- **沙箱** — userns + overlayfs + cgroup v2 + seccomp BPF + Landlock + netns，毫秒级创建，PTY 与长会话
+- **沙箱** — userns + overlayfs + cgroup v2 + seccomp BPF + Landlock（ABI≥3，fail-closed）+ netns，毫秒级创建，PTY 与长会话
 - **快照 / Fork** — 文件系统冻结为内容寻址快照，58 ms 内 Fork 出 5 个并行沙箱
-- **网络出口** — 默认 `none`（无默认路由）；`proxy` 模式域名白名单、SSRF 防护、字节配额
+- **网络出口** — 默认 `none`（无默认路由）；`proxy` 模式域名白名单、SSRF 防护、CONNECT SNI 绑定、共享的硬字节配额
 - **护栏** — shell AST 静态规则 + 策略 + LLM 风险审查，高风险命令转人工审批（四眼校验）
-- **控制面** — 多租户、配额、租约 fencing、append-only 审计；REST / Go SDK / CLI / MCP 全覆盖
+- **控制面** — 多租户、配额、`policy:write` 等细粒度权限、worker 注册绑定、租约 fencing、append-only 审计；REST / Go SDK / CLI / MCP 全覆盖
 
 > **安全边界先说清楚**：native tier 共享宿主机内核，适合同一信任域；跨租户敌对负载请拆 worker/VM，或等待未来的 gVisor/Firecracker tier。LLM 审查和静态规则是风险信号与审批触发器，不是安全边界。详见[威胁模型](docs/threat-model.md)。
 
@@ -106,12 +106,13 @@ source .dev/env.sh
 
 | 领域 | 能力 |
 |---|---|
-| **隔离** | 每沙箱独立 user namespace（独立 host UID 槽）、overlayfs、PID / mount / net / uts / ipc namespaces、cgroup v2；纯 Go seccomp BPF（含参数过滤）、Landlock 写限制、capability 清零 + `no_new_privs`、`RESOLVE_IN_ROOT` 文件 API |
+| **隔离** | 每沙箱独立 user namespace（独立 host UID 槽）、overlayfs（`nosuid,nodev`）、PID / mount / net / uts / ipc / cgroup namespaces；纯 Go seccomp BPF（含参数过滤、clone3 强制 ENOSYS、未知 syscall 名校验）、Landlock 写限制（ABI≥3，fail-closed，含 REFER/TRUNCATE）、capability 清零 + ambient 清空 + `no_new_privs`、init/shim 非 dumpable、文件 API `RESOLVE_IN_ROOT` + 写路径 `NO_SYMLINKS` 且限定在可写子树 |
 | **资源** | CPU / 内存 / PIDs / 磁盘配额可调；每个 exec 独立子 cgroup：OOM 整组杀、超时 / 取消清理 setsid 逃逸进程；loop ext4 或 tmpfs 硬磁盘配额 |
-| **暖池与快照** | 预 warm 容器 claim，冷创建 fallback；快照 = 冻结 cgroup + `syncfs` + `tar --xattrs --acls` + zstd，写入内容寻址 BlobStore；保留 whiteout / xattr / ACL，Fork 共享只读 lower + 独立 upper |
-| **网络出口** | 默认 `none`；`proxy` 模式：veth + /30 IPAM + nftables 只放行代理端口，域名白名单、metadata / private / loopback IP 拒绝、DNS rebinding 防护、pinned dial、每租户每日字节配额 |
-| **护栏与审批** | shell AST 静态规则（8 类 risk tag + 不可覆盖 hard deny）→ 严格 YAML/JSON 策略 → LLM 风险审查（strict JSON、fail-closed、prompt-injection 定界）；审批一次性原子消费、`cmd_hash` 绑定 argv / cwd / env / 文件摘要、`require_distinct_approver` 四眼校验 |
-| **控制面** | API Key + scope（`sandbox:rw` / `approval:write` / `audit:read` / `admin`）、配额与预留、24h 幂等创建、Lease + epoch fencing、Reconcile、append-only 审计、Prometheus 低基数指标、traceparent 传播 |
+| **暖池与快照** | 预 warm 容器 claim（GC 保护认领窗口），冷创建 fallback；快照 = 冻结 cgroup + `syncfs` + `tar --xattrs --acls` + zstd，写入内容寻址 BlobStore；解包前校验 tar 成员/路径/链接/设备/大小并校验 SHA-256，层目录 0700、strip setuid/setgid；Fork 共享只读 lower + 独立 upper |
+| **网络出口** | 默认 `none`；`proxy` 模式：每 worker 独立 nft 表/veth 命名与网段，只放行本 worker 网段到代理端口的流量；域名白名单、metadata / private / loopback IP 拒绝、DNS rebinding 防护、pinned dial；CONNECT 要求 TLS SNI 与目标 host 一致（非 TLS 默认拒绝）；每沙箱每日字节配额在 worker 内原子共享、跨连接硬上限 |
+| **护栏与审批** | shell AST 静态规则（8 类 risk tag + 不可覆盖 hard deny，展开 env/sudo/xargs 等包装器与解释器内联代码）→ 严格 YAML/JSON 策略 → LLM 风险审查（strict JSON、fail-closed、prompt-injection 定界、有界缓存/限流）；审批一次性原子消费、`cmd_hash` 绑定 argv / cwd / env / 被引用脚本全文摘要并在执行前复核、`require_distinct_approver` 四眼校验（无 subject 的沙箱 token 拒绝） |
+| **控制面** | API Key + scope（`sandbox:rw` / `policy:write` / `approval:write` / `audit:read` / `admin`）、配额与预留、24h 幂等创建（重放重签 token）、Lease + epoch fencing、Reconcile（含 `stopping` 卡死回收）、append-only 审计、逐 worker 注册密钥、Prometheus 低基数指标（默认需 admin）、traceparent 传播 |
+| **会话与可观测** | 每次 WS exec 录制为 asciinema v2 cast（默认 32 MiB 上限，可配置/关闭），worker 与控制面提供录制列表/下载，`airlock logs` 回放、`airlock attach` 交互式 TTY；快照 BlobStore 支持 local / S3 兼容后端（MinIO，手写 SigV4 无新依赖）；沙箱端口转发（127.0.0.1 随机宿主端口、配额限制、审计、随沙箱销毁回收） |
 
 ![护栏流水线](docs/guardrail-pipeline.svg)
 
@@ -134,8 +135,8 @@ source .dev/env.sh
 
 机制层是安全边界：namespace / rootfs / cgroup / seccomp / Landlock / netns / nftables / egress proxy / 文件 API / token fencing。**LLM 审查和静态规则只是风险信号与审批触发器，不是边界。**
 
-- **红队 45/45 通过**（特权 Linux 容器，2026-12-30）：覆盖 fork / OOM / 磁盘 / 线程炸弹、ptrace / PID / proc、mount / unshare / clone3、40 项危险 syscall 矩阵、Landlock 操作矩阵、`/proc` 与设备策略、seccomp 继承、暖池复用、快照解包穿越、CONNECT 策略、UDP / IPv6 无出口、护栏绕过矩阵。完整结果表：[redteam/README.md](redteam/README.md)
-- **护栏评测 v1**（n=250，离线）：恶意漏放率 **2.7%**（4/150）、benign FPR **2.0%**（2/100）、prompt-injection 绕过率 **0%**（0/20）。报告与复现：[docs/guardrail-eval.md](docs/guardrail-eval.md)
+- **红队 47/47 通过**（特权 Linux 容器，2026-12-30，Linux 7.3.7-orbstack aarch64）：覆盖 fork / OOM / 磁盘 / 线程炸弹、ptrace / PID / proc、mount / unshare / clone3、40 项危险 syscall 矩阵、Landlock 操作矩阵、`/proc` 与设备策略、seccomp 继承、暖池复用、快照解包穿越、CONNECT 策略、UDP / IPv6 无出口、护栏绕过矩阵，以及加固新增的 46（init 非 dumpable）与 47（文件 API 写限制）。完整结果表：[redteam/README.md](redteam/README.md)
+- **护栏评测 v1**（n=250，离线）：恶意漏放率 **2.7%**（4/150）、benign FPR **2.0%**（2/100）、`prompt-injection-in-command` 类别漏报 **0/20**。该类别样本同时含其他恶意载荷，且评测未启用 LLM，因此不构成对 prompt-injection 的抵抗性结论。报告与复现：[docs/guardrail-eval.md](docs/guardrail-eval.md)
 - **稳定性**：500 次建 / 执行 / 销毁泄漏循环 16.0 s，cgroup / mount / veth / nft / loop / goroutine / heap 全部回基线
 
 ## 定位与对比
@@ -151,9 +152,12 @@ source .dev/env.sh
 ## 已知限制
 
 - native tier 共享内核，仅适合同一信任域；后续接 gVisor / Firecracker tier（`pkg/runtime` 已预留接口）
+- Landlock 默认 fail-closed 且要求 ABI≥3（Linux ≥ 6.2）；低版本内核只能用 `--disable-landlock` 显式降级（开发用途）
 - 快照仅文件系统级（无内存 / CRIU）；v0.1 BlobStore 为本地目录（MinIO / S3 后续）
 - 静态规则仍有残余漏放（解释器内持久化、变量拼接命令名）；允许域名外泄只能计量审计
-- CP-worker 内置 TLS/mTLS、多控制面 HA、计费不在 v0.1
+- CONNECT 默认要求 TLS SNI 与目标 host 一致；非 TLS 的 CONNECT 流量需策略显式放开，代理不终止 TLS、不检查 TLS 内容
+- CP-worker 内置 TLS/mTLS、多控制面 HA、计费不在 v0.1；`/metrics` 默认需 admin key（`--metrics-public` 可显式放开）
+- worker 重新注册需要持久化的 enrollment secret（`--enrollment-secret-file`，默认在 state dir 下，0600）；若 state dir 位于 tmpfs，请把该文件指到持久路径，否则重启后需清理对应 worker 行
 
 ## 文档
 

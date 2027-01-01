@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -31,6 +30,10 @@ import (
 type Config struct {
 	WorkerBootstrapToken string
 	Logger               *slog.Logger
+	// MetricsPublic exposes GET /metrics without authentication. It is off by
+	// default: metrics reveal worker IDs, templates and sandbox counts and the
+	// handler runs several database queries per scrape.
+	MetricsPublic bool
 }
 
 // Server is the control-plane HTTP handler.
@@ -40,6 +43,7 @@ type Server struct {
 	Registry             *obs.Registry
 	WorkerBootstrapToken string
 	Logger               *slog.Logger
+	MetricsPublic        bool
 }
 
 // NewServer builds a Server.
@@ -54,7 +58,7 @@ func NewServer(svc *service.Service, cfg Config) *Server {
 	}
 	return &Server{
 		Service: svc, Auth: &auth.Authenticator{Store: svc.Store}, Registry: reg,
-		WorkerBootstrapToken: cfg.WorkerBootstrapToken, Logger: logger,
+		WorkerBootstrapToken: cfg.WorkerBootstrapToken, Logger: logger, MetricsPublic: cfg.MetricsPublic,
 	}
 }
 
@@ -62,7 +66,6 @@ type ctxKey int
 
 const (
 	ctxRequestID ctxKey = iota + 1
-	ctxTraceparent
 )
 
 func requestIDFromContext(ctx context.Context) string {
@@ -122,7 +125,6 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				"method", r.Method, "path", r.URL.Path, "status", status,
 				"duration_ms", float64(time.Since(start).Microseconds())/1000.0)
 		}()
-		_ = ctxTraceparent
 		next.ServeHTTP(sw, r.WithContext(ctx))
 	})
 }
@@ -150,6 +152,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/decisions", s.handleListDecisions)
 	mux.HandleFunc("PUT /v1/sandboxes/{id}/files", s.handlePutFile)
 	mux.HandleFunc("GET /v1/sandboxes/{id}/files", s.handleGetFile)
+	mux.HandleFunc("GET /v1/sandboxes/{id}/recordings", s.handleListRecordings)
+	mux.HandleFunc("GET /v1/sandboxes/{id}/recordings/{execID}", s.handleGetRecording)
+	mux.HandleFunc("POST /v1/sandboxes/{id}/ports", s.handleOpenPort)
+	mux.HandleFunc("GET /v1/sandboxes/{id}/ports", s.handleListPorts)
+	mux.HandleFunc("DELETE /v1/sandboxes/{id}/ports/{hostPort}", s.handleClosePort)
 
 	// Internal APIs (never expose publicly; separate route space).
 	mux.HandleFunc("POST /internal/workers/register", s.handleWorkerRegister)
@@ -186,6 +193,13 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) b
 	ae := service.AsAPIError(err)
 	if ae.Status == 0 {
 		ae.Status = http.StatusInternalServerError
+	}
+	if ae.Status >= http.StatusInternalServerError {
+		// Never leak raw database/worker/internal error strings to clients.
+		s.Logger.Error("request_failed",
+			"request_id", requestIDFromContext(r.Context()), "code", ae.Code, "error", err.Error())
+		ae.Message = "internal server error"
+		ae.Details = nil
 	}
 	if ae.RetryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(ae.RetryAfter))
@@ -240,6 +254,11 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !s.MetricsPublic {
+		if _, ok := s.requirePrincipal(w, r, auth.ScopeAdmin); !ok {
+			return
+		}
+	}
 	updater := func(reg *obs.Registry) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -400,7 +419,10 @@ func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
-	p, ok := s.requirePrincipal(w, r, auth.ScopeSandboxRW)
+	// Tenant policy controls guardrail/approval/egress behavior: writing it is
+	// an administrative action and must not be possible with a routine
+	// sandbox:rw key.
+	p, ok := s.requirePrincipal(w, r, auth.ScopePolicyWrite)
 	if !ok {
 		return
 	}
@@ -613,9 +635,16 @@ func (s *Server) handleForkSnapshot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, sandboxes)
 }
 
-var fileProxyClient = &http.Client{Timeout: 120 * time.Second}
+var fileProxyClient = &http.Client{
+	Timeout: 120 * time.Second,
+	// A worker redirect must never turn the CP into an open proxy/SSRF pivot.
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
-func (s *Server) proxySandboxFile(w http.ResponseWriter, r *http.Request) {
+// proxySandboxWorker relays an authenticated sandbox-scoped request to the
+// owning worker under the /v1/sandboxes/{id} prefix. rawBody forwards the
+// client body (file PUT); otherwise the request is a GET.
+func (s *Server) proxySandboxWorker(w http.ResponseWriter, r *http.Request, suffix string, rawBody bool) {
 	p, ok := s.requirePrincipal(w, r, auth.ScopeSandboxRW)
 	if !ok {
 		return
@@ -626,12 +655,12 @@ func (s *Server) proxySandboxFile(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	target := endpoint + "/v1/sandboxes/" + url.PathEscape(id) + "/files"
+	target := endpoint + "/v1/sandboxes/" + url.PathEscape(id) + suffix
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
 	var body io.Reader
-	if r.Method == http.MethodPut {
+	if rawBody {
 		body = r.Body
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, body)
@@ -653,7 +682,7 @@ func (s *Server) proxySandboxFile(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := fileProxyClient.Do(req)
 	if err != nil {
-		s.writeError(w, r, &service.APIError{Status: http.StatusBadGateway, Code: "worker_unavailable", Message: err.Error()})
+		s.writeError(w, r, &service.APIError{Status: http.StatusBadGateway, Code: "worker_unavailable", Message: "worker unavailable"})
 		return
 	}
 	defer resp.Body.Close()
@@ -667,8 +696,72 @@ func (s *Server) proxySandboxFile(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
-func (s *Server) handlePutFile(w http.ResponseWriter, r *http.Request) { s.proxySandboxFile(w, r) }
-func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) { s.proxySandboxFile(w, r) }
+func (s *Server) handlePutFile(w http.ResponseWriter, r *http.Request) {
+	s.proxySandboxWorker(w, r, "/files", true)
+}
+func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
+	s.proxySandboxWorker(w, r, "/files", false)
+}
+
+func (s *Server) handleListRecordings(w http.ResponseWriter, r *http.Request) {
+	s.proxySandboxWorker(w, r, "/recordings", false)
+}
+
+func (s *Server) handleGetRecording(w http.ResponseWriter, r *http.Request) {
+	execID := r.PathValue("execID")
+	s.proxySandboxWorker(w, r, "/recordings/"+url.PathEscape(execID), false)
+}
+
+func (s *Server) handleOpenPort(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requirePrincipal(w, r, auth.ScopeSandboxRW)
+	if !ok {
+		return
+	}
+	var req struct {
+		Port int `json:"port"`
+	}
+	if err := decodeJSONBody(w, r, &req, 64<<10); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	m, err := s.Service.OpenSandboxPort(r.Context(), p, r.PathValue("id"), req.Port)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, m)
+}
+
+func (s *Server) handleListPorts(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requirePrincipal(w, r, auth.ScopeSandboxRW)
+	if !ok {
+		return
+	}
+	ports, err := s.Service.ListSandboxPorts(r.Context(), p, r.PathValue("id"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ports": ports})
+}
+
+func (s *Server) handleClosePort(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requirePrincipal(w, r, auth.ScopeSandboxRW)
+	if !ok {
+		return
+	}
+	hostPort, err := strconv.Atoi(r.PathValue("hostPort"))
+	if err != nil || hostPort < 1 || hostPort > 65535 {
+		s.writeError(w, r, &service.APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "invalid host port"})
+		return
+	}
+	m, err := s.Service.CloseSandboxPort(r.Context(), p, r.PathValue("id"), hostPort)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
+}
 
 // --- internal endpoints ---
 
@@ -814,5 +907,3 @@ func (s *Server) handleEgressEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "request_id": requestIDFromContext(r.Context())})
 }
-
-var _ = fmt.Sprintf

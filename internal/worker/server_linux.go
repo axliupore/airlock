@@ -49,6 +49,7 @@ type Server struct {
 	creates  map[string]*createOp
 	verifier *token.Verifier
 	control  ControlClient
+	ports    *portManager
 }
 
 type createOp struct {
@@ -71,7 +72,7 @@ func NewServer(mgr *Manager, cfg ServerConfig) *Server {
 	reg.RegisterGauge("airlock_warm_pool_ready", "Warm containers ready")
 	reg.RegisterGauge("airlock_sandboxes_active", "Active sandboxes on this worker")
 	reg.RegisterCounter("airlock_exec_total", "Execs by reason")
-	s := &Server{mgr: mgr, cfg: cfg, metrics: reg, logger: cfg.Logger, epochs: make(map[string]int64), creates: make(map[string]*createOp)}
+	s := &Server{mgr: mgr, cfg: cfg, metrics: reg, logger: cfg.Logger, epochs: make(map[string]int64), creates: make(map[string]*createOp), ports: newPortManager()}
 	return s
 }
 
@@ -281,6 +282,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/sandboxes/{id}/exec", s.handleWSExec)
 	mux.HandleFunc("PUT /v1/sandboxes/{id}/files", s.handleFilePut)
 	mux.HandleFunc("GET /v1/sandboxes/{id}/files", s.handleFileGet)
+	mux.HandleFunc("GET /v1/sandboxes/{id}/recordings", s.handleRecordingsList)
+	mux.HandleFunc("GET /v1/sandboxes/{id}/recordings/{execID}", s.handleRecordingGet)
+	mux.HandleFunc("POST /internal/sandboxes/{id}/ports", s.handleInternalPortOpen)
+	mux.HandleFunc("DELETE /internal/sandboxes/{id}/ports/{hostPort}", s.handleInternalPortClose)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "worker_id": s.cfg.ID})
@@ -418,6 +423,7 @@ func (s *Server) handleInternalDelete(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusInternalServerError, "destroy_failed", err.Error())
 		return
 	}
+	s.ports.closeForSandbox(id)
 	s.deleteEpoch(id)
 	s.metrics.Inc("airlock_gc_actions_total", "GC actions", obs.Labels{"kind": "sandbox_destroyed"})
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "state": "stopped"})
